@@ -12,7 +12,7 @@ from rest_framework import serializers
 from apps.branch_data.services import database_alias_for_branch
 
 from .models import Brand, Category, Product, ProductStock, Rack
-from .serializers import ProductSerializer
+from .serializers import TenantProductSerializer
 from .physical_catalog import physical_product_supplier_id
 
 EXPECTED_HEADERS = [
@@ -95,7 +95,7 @@ def _warranty_days(value: Any) -> int:
     return int(round(amount))
 
 
-def _get_by_name(model, field_name: str, value: Any, row_number: int):
+def _get_by_name(model, field_name: str, value: Any, row_number: int, *, alias: str):
     name = _normalise_text(value)
 
     if not name:
@@ -103,7 +103,7 @@ def _get_by_name(model, field_name: str, value: Any, row_number: int):
             {f"row_{row_number}": [f"{model._meta.verbose_name.title()} is required."]}
         )
 
-    queryset = model.objects.filter(**{f"{field_name}__iexact": name})
+    queryset = model.objects.using(alias).filter(**{f"{field_name}__iexact": name})
 
     if model in {Brand, Category}:
         queryset = queryset.filter(is_active=True)
@@ -122,16 +122,15 @@ def _get_by_name(model, field_name: str, value: Any, row_number: int):
     return item
 
 
-def _get_supplier(branch, value: Any, row_number: int):
+def _get_supplier(branch, value: Any, row_number: int, *, alias: str):
     name = _normalise_text(value)
     if not name:
         return None
 
     from apps.suppliers.models import Supplier
 
-    using = database_alias_for_branch(branch.id)
     item = (
-        Supplier.objects.using(using)
+        Supplier.objects.using(alias)
         .filter(
             branch_id=branch.id,
             supplier_name__iexact=name,
@@ -151,13 +150,13 @@ def _get_supplier(branch, value: Any, row_number: int):
     return item
 
 
-def _get_rack(branch, value: Any, row_number: int):
+def _get_rack(branch, value: Any, row_number: int, *, alias: str):
     code = _normalise_text(value)
     if not code:
         return None
 
-    item = Rack.objects.filter(
-        branch=branch,
+    item = Rack.objects.using(alias).filter(
+        branch_id=branch.pk,
         rack_code__iexact=code,
         is_active=True,
     ).first()
@@ -298,11 +297,20 @@ def parse_product_workbook(uploaded_file) -> list[dict[str, Any]]:
     return grouped
 
 
-@transaction.atomic
 def import_products_from_workbook(*, request, branch, uploaded_file):
+    from apps.branch_data.schema_routing import register_branch_connection
+
+    alias = register_branch_connection(branch.pk, branch.tax_mode)
     grouped = parse_product_workbook(uploaded_file)
     created_products = []
 
+    # One tenant transaction: validation errors cannot leave half an import.
+    with transaction.atomic(using=alias):
+        return _import_parsed_products(request, branch, grouped, alias)
+
+
+def _import_parsed_products(request, branch, grouped, alias):
+    created_products = []
     for product_data in grouped:
         row_number = product_data.pop("row_number")
         brand_name = product_data.pop("brand")
@@ -311,15 +319,15 @@ def import_products_from_workbook(*, request, branch, uploaded_file):
         rack_code = product_data.pop("rack")
         variants = product_data.pop("variants")
 
-        brand = _get_by_name(Brand, "name", brand_name, row_number)
-        category = _get_by_name(Category, "name", category_name, row_number)
-        supplier = _get_supplier(branch, supplier_name, row_number)
-        rack = _get_rack(branch, rack_code, row_number)
+        brand = _get_by_name(Brand, "name", brand_name, row_number, alias=alias)
+        category = _get_by_name(Category, "name", category_name, row_number, alias=alias)
+        supplier = _get_supplier(branch, supplier_name, row_number, alias=alias)
+        rack = _get_rack(branch, rack_code, row_number, alias=alias)
 
         sku = product_data["sku"]
 
-        if Product.objects.filter(
-            branch=branch,
+        if Product.objects.using(alias).filter(
+            branch_id=branch.pk,
             sku__iexact=sku,
             is_deleted=False,
         ).exists():
@@ -334,7 +342,7 @@ def import_products_from_workbook(*, request, branch, uploaded_file):
         barcode = product_data.get("barcode")
         if barcode not in (None, ""):
             barcode = str(barcode).strip()
-            if Product.objects.filter(barcode=barcode).exists():
+            if Product.objects.using(alias).filter(barcode=barcode).exists():
                 raise serializers.ValidationError(
                     {f"row_{row_number}": [f"Barcode '{barcode}' already exists."]}
                 )
@@ -376,7 +384,7 @@ def import_products_from_workbook(*, request, branch, uploaded_file):
             "variants": variants,
         }
 
-        serializer = ProductSerializer(
+        serializer = TenantProductSerializer(
             data=payload,
             context={"request": request},
         )

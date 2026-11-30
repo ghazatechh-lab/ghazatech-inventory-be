@@ -1680,27 +1680,33 @@ class TenantProductSerializer(ProductSerializer):
                         }
                     )
                 self._create_opening_stock(obj, variant, stock, int(qty))
-                from .models import RackStockAllocation
-                rack_ids = {rack.pk for rack in racks}
-                if not isinstance(rack_quantities, dict):
-                    raise serializers.ValidationError({'rack_quantities': 'Provide rack quantities as a mapping.'})
-                try:
-                    allocation = {int(key): int(value) for key, value in rack_quantities.items()}
-                except (ValueError, TypeError):
-                    raise serializers.ValidationError({'rack_quantities': 'Rack quantities must be whole numbers.'})
-                if len(rack_ids) == 1 and not allocation:
-                    allocation = {next(iter(rack_ids)): int(qty)}
-                eligible_ids = set(Rack.objects.using(alias).filter(
-                    pk__in=rack_ids, branch_id=obj.branch_id, is_active=True
-                ).values_list("pk", flat=True))
-                if eligible_ids != rack_ids:
-                    raise serializers.ValidationError({'racks': 'Select active racks in this physical branch.'})
-                if any(value < 0 for value in allocation.values()) or set(allocation) != rack_ids or sum(allocation.values()) != int(qty):
-                    raise serializers.ValidationError({'rack_quantities': 'Assign the entire initial quantity across the selected racks.'})
-                RackStockAllocation.objects.using(alias).bulk_create([
-                    RackStockAllocation(stock_id=stock.pk, rack_id=rack_id, quantity=amount)
-                    for rack_id, amount in allocation.items() if amount
-                ])
+                # Opening stock may remain unallocated when no rack was
+                # selected (e.g. a product spreadsheet import). Stock is
+                # still recorded in the physical warehouse and movement log.
+                if racks:
+                    from .models import RackStockAllocation
+                    rack_ids = {rack.pk for rack in racks}
+                    if rack_quantities is None:
+                        rack_quantities = {}
+                    if not isinstance(rack_quantities, dict):
+                        raise serializers.ValidationError({'rack_quantities': 'Provide rack quantities as a mapping.'})
+                    try:
+                        allocation = {int(key): int(value) for key, value in rack_quantities.items()}
+                    except (ValueError, TypeError):
+                        raise serializers.ValidationError({'rack_quantities': 'Rack quantities must be whole numbers.'})
+                    if len(rack_ids) == 1 and not allocation:
+                        allocation = {next(iter(rack_ids)): int(qty)}
+                    eligible_ids = set(Rack.objects.using(alias).filter(
+                        pk__in=rack_ids, branch_id=obj.branch_id, is_active=True
+                    ).values_list("pk", flat=True))
+                    if eligible_ids != rack_ids:
+                        raise serializers.ValidationError({'racks': 'Select active racks in this physical branch.'})
+                    if any(value < 0 for value in allocation.values()) or set(allocation) != rack_ids or sum(allocation.values()) != int(qty):
+                        raise serializers.ValidationError({'rack_quantities': 'Assign the entire initial quantity across the selected racks.'})
+                    RackStockAllocation.objects.using(alias).bulk_create([
+                        RackStockAllocation(stock_id=stock.pk, rack_id=rack_id, quantity=amount)
+                        for rack_id, amount in allocation.items() if amount
+                    ])
         # Product edits update the supplied variants; omission is NOT deletion.
         # Historical/base/hidden variants can exist outside the editor payload.
         # Preserve them (and their stock and allocations) unchanged. Variant

@@ -90,6 +90,19 @@ class StockTransferViewSet(DefaultCombinedBranchRequestMixin, ModelViewSet):
         queryset = super().get_queryset()
 
         active_branch = self._active_branch()
+        # Non-admin branch users must never obtain records from another branch
+        # by editing the branch query parameter or omitting it.
+        if not is_admin_user(self.request.user):
+            from apps.common.branch_access import can_switch_branches, get_user_branch_id
+            if not can_switch_branches(self.request.user):
+                assigned_id = get_user_branch_id(self.request.user)
+                if assigned_id is None:
+                    return queryset.none()
+                active_branch = Branch.objects.using("default").filter(
+                    pk=assigned_id, is_active=True, tax_mode__in=["VAT", "NON_VAT"],
+                ).first()
+                if active_branch is None:
+                    return queryset.none()
         if active_branch and is_physical_branch(active_branch):
             # Source branch owns the transfer from creation through dispatch and
             # keeps it in history afterwards. The destination branch receives
@@ -288,6 +301,75 @@ class StockTransferViewSet(DefaultCombinedBranchRequestMixin, ModelViewSet):
             message="Transfer dispatched successfully",
         )
 
+    @action(detail=True, methods=["get"], url_path="destination-racks")
+    def destination_racks(self, request, pk=None):
+        """Show existing racks holding the same SKU/variant at the destination.
+
+        This reads destination-tenant inventory only. All rack choices remain
+        branch-scoped and are revalidated during receipt.
+        """
+        from apps.branch_data.schema_routing import register_branch_connection
+        from apps.common.branch_access import can_switch_branches, get_user_branch_id
+        from apps.inventory.models import Product, ProductVariant, ProductStock, RackStockAllocation
+        from .models import StockTransferItem
+
+        transfer = self.get_object()
+        branch = self._require_physical_action_branch(transfer, action_name="receive")
+        if not is_admin_user(request.user) and not can_switch_branches(request.user):
+            if str(get_user_branch_id(request.user) or "") != str(branch.pk):
+                raise PermissionDenied("Only the destination branch can inspect destination rack stock.")
+        source_alias = register_branch_connection(transfer.from_branch_id, transfer.from_branch.tax_mode)
+        dest_alias = register_branch_connection(branch.pk, branch.tax_mode)
+        source_products = {}
+        source_variants = {}
+        result = {}
+        for item in StockTransferItem.objects.using("default").filter(transfer_id=transfer.pk):
+            source_pk = item.source_product_id or item.product_id
+            if source_pk not in source_products:
+                source_products[source_pk] = Product.objects.using(source_alias).filter(pk=source_pk).first()
+            source = source_products[source_pk]
+            options = []
+            if source:
+                destination = Product.objects.using(dest_alias).filter(
+                    branch_id=branch.pk, sku__iexact=source.sku, is_deleted=False,
+                ).first()
+                if destination:
+                    source_variant_pk = item.source_variant_id or item.variant_id
+                    variant_id = None
+                    if source_variant_pk:
+                        if source_variant_pk not in source_variants:
+                            source_variants[source_variant_pk] = ProductVariant.objects.using(source_alias).filter(
+                                pk=source_variant_pk, product_id=source.pk,
+                            ).first()
+                        source_variant = source_variants[source_variant_pk]
+                        if source_variant and not source_variant.is_base:
+                            dest_variant = ProductVariant.objects.using(dest_alias).filter(
+                                product_id=destination.pk, attributes=source_variant.attributes,
+                                is_base=False,
+                            ).first()
+                            if dest_variant is None:
+                                result[str(item.pk)] = []
+                                continue
+                            variant_id = dest_variant.pk
+                    stocks = ProductStock.objects.using(dest_alias).filter(
+                        branch_id=branch.pk, product_id=destination.pk, variant_id=variant_id,
+                    )
+                    allocations = RackStockAllocation.objects.using(dest_alias).filter(
+                        stock_id__in=stocks.values("pk"), quantity__gt=0,
+                        rack__branch_id=branch.pk, rack__is_active=True,
+                    ).select_related("rack")
+                    totals = {}
+                    for allocation in allocations:
+                        rack = allocation.rack
+                        entry = totals.setdefault(rack.pk, {
+                            "rack_id": rack.pk, "rack_code": rack.rack_code,
+                            "rack_name": rack.rack_name, "quantity": 0,
+                        })
+                        entry["quantity"] += int(allocation.quantity)
+                    options = sorted(totals.values(), key=lambda r: (r["rack_code"], r["rack_id"]))
+            result[str(item.pk)] = options
+        return Response(result)
+
     @action(detail=True, methods=["post"], url_path="receive")
     def receive_transfer(self, request, pk=None):
         transfer = self.get_object()
@@ -310,6 +392,8 @@ class StockTransferViewSet(DefaultCombinedBranchRequestMixin, ModelViewSet):
         if not isinstance(assignments, dict):
             raise serializers.ValidationError({'racks': 'Choose a destination rack for each transfer item.'})
         alias = register_branch_connection(destination_branch.pk, destination_branch.tax_mode)
+        if transfer.status not in ('IN_TRANSIT', 'DISPATCHED'):
+            raise serializers.ValidationError({'status': 'Only dispatched transfers awaiting receipt can be received.'})
         items = list(StockTransferItem.objects.using('default').filter(transfer_id=transfer.pk))
         for item in items:
             try:

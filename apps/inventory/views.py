@@ -51,22 +51,13 @@ from apps.branches.models import Branch
 
 
 def _inventory_request_scope(request, *, require_physical=False):
-    """Resolve a physical tenant with server-side user/branch authorization.
+    """Resolve a selected physical branch to its schema, never to public.
 
-    Normal branch users are scoped to their assigned branch even when the
-    frontend has an old branch ID in localStorage. Switching privileges are
-    honored only when they are actually granted.
+    Shared configuration remains on default. Query/body fallbacks support
+    existing clients that send branch IDs instead of X-Branch-ID.
     """
     from apps.branch_data.context import get_active_branch_id
     from apps.branch_data.schema_routing import register_branch_connection
-    from apps.common.branch_access import (
-        can_switch_branches, can_view_all_branches, get_user_branch_id,
-    )
-    from rest_framework.exceptions import PermissionDenied
-
-    user = request.user
-    if not user or not user.is_authenticated:
-        raise PermissionDenied("Authentication is required.")
 
     raw = (
         request.query_params.get("branch")
@@ -74,31 +65,11 @@ def _inventory_request_scope(request, *, require_physical=False):
         or (
             request.data.get("branch")
             if request.method in {"POST", "PUT", "PATCH"}
-            and hasattr(request.data, "get")
+            and isinstance(request.data, dict)
             else None
         )
         or get_active_branch_id()
     )
-    assigned_id = get_user_branch_id(user)
-    unrestricted = can_view_all_branches(user)
-    switching = can_switch_branches(user)
-
-    # The logged-in user's assigned branch is authoritative when no switching
-    # permission exists. Explicit attempts to reach a different branch fail.
-    if not switching:
-        if not assigned_id:
-            raise PermissionDenied("No branch is assigned to your account.")
-        if raw not in (None, "", "all", "ALL"):
-            try:
-                selected = int(raw)
-            except (ValueError, TypeError):
-                raise ValidationError({"branch": "Invalid branch ID."})
-            if selected != int(assigned_id):
-                raise PermissionDenied("You can only access your assigned branch.")
-        raw = assigned_id
-    elif raw in (None, "", "all", "ALL") and not unrestricted:
-        raw = assigned_id
-
     if raw in (None, "", "all", "ALL"):
         if require_physical:
             raise ValidationError({"branch": "Select a physical branch first."})
@@ -107,11 +78,11 @@ def _inventory_request_scope(request, *, require_physical=False):
         branch = Branch.objects.using("default").get(pk=int(raw), is_active=True)
     except (Branch.DoesNotExist, ValueError, TypeError):
         raise ValidationError({"branch": "Invalid or inactive branch."})
-    if not switching and branch.pk != int(assigned_id):
-        raise PermissionDenied("You can only access your assigned branch.")
     if branch.tax_mode not in {"VAT", "NON_VAT"}:
         if require_physical:
-            raise ValidationError({"branch": "Select a physical VAT or NON-VAT branch."})
+            raise ValidationError(
+                {"branch": "Select a physical VAT or NON-VAT branch."}
+            )
         return branch, None
     alias = register_branch_connection(branch.pk, branch.tax_mode)
     return branch, alias
@@ -219,13 +190,6 @@ class TenantCatalogMixin:
                     raise ValidationError(
                         {"source_branch_id": "Invalid physical source branch."}
                     )
-                from apps.common.branch_access import (
-                    can_switch_branches, get_user_branch_id,
-                )
-                if (not can_switch_branches(self.request.user)
-                        and physical.pk != get_user_branch_id(self.request.user)):
-                    from rest_framework.exceptions import PermissionDenied
-                    raise PermissionDenied("You can only access your assigned branch.")
                 alias = register_branch_connection(physical.pk, physical.tax_mode)
         if alias is None:
             # Consolidated catalog is handled separately; never show stale
@@ -988,6 +952,149 @@ class ProductViewSet(ModelViewSet):
 
         return queryset.order_by("product_name", "pk")
 
+    @action(detail=True, methods=["get", "patch"], url_path="initial-quantity")
+    def initial_quantity(self, request, pk=None):
+        """Correct a warehouse's opening quantity before any purchasing/activity.
+
+        This is intentionally separate from Product PATCH: changing prices or rack
+        links must never silently change physical stock. The mutation writes a
+        signed stock movement and does not change any other warehouse row.
+        """
+        from django.db.models import Sum
+        from rest_framework.exceptions import PermissionDenied
+        from apps.common.branch_access import (
+            can_switch_branches, get_user_branch_id, user_has_permission,
+        )
+        from apps.purchases.models import PurchaseOrderItem, GoodsReceivedItem
+
+        branch, alias = _inventory_request_scope(request, require_physical=True)
+        if not can_switch_branches(request.user):
+            if str(get_user_branch_id(request.user) or "") != str(branch.pk):
+                raise PermissionDenied("You can edit stock only in your assigned branch.")
+        if request.method == "PATCH" and not (
+            user_has_permission(request.user, "inventory.products.edit")
+            and user_has_permission(request.user, "inventory.adjustments.create")
+        ):
+            raise PermissionDenied("Product edit and stock adjustment permissions are required.")
+
+        product = self.get_object()  # Tenant-scoped, also checks object permissions.
+        if product._state.db != alias or product.branch_id != branch.pk:
+            raise ValidationError({"branch": "Product does not belong to the selected branch."})
+
+        def blocking_reason():
+            # Do not revise opening quantities after purchasing or any later
+            # activity (sale, return, transfer, adjustment, etc.). Enforce this
+            # across all variants and warehouses of the product.
+            if (PurchaseOrderItem.objects.using(alias).filter(product_id=product.pk).exists()
+                    or GoodsReceivedItem.objects.using(alias).filter(product_id=product.pk).exists()):
+                return "A purchase record exists. Use Stock Adjustments or GRN instead."
+            if StockMovement.objects.using(alias).filter(
+                product_id=product.pk, branch_id=branch.pk,
+            ).exclude(movement_type="OPENING").exclude(reference_type="OPENING_QTY_CORRECTION").exists():
+                return "Stock activity after opening exists. Use Stock Adjustments instead."
+            return None
+
+        def rows():
+            stocks = list(ProductStock.objects.using(alias).filter(
+                product_id=product.pk, branch_id=branch.pk,
+            ).order_by("pk"))
+            allocations = dict(RackStockAllocation.objects.using(alias)
+                .filter(stock_id__in=[s.pk for s in stocks])
+                .values("stock_id").annotate(total=Sum("quantity"))
+                .values_list("stock_id", "total"))
+            return [{
+                "stock_id": item.pk, "variant_id": item.variant_id,
+                "warehouse": item.warehouse,
+                "current_stock": int(item.current_stock),
+                "reserved_stock": int(item.reserved_stock),
+                "damaged_stock": int(item.damaged_stock),
+                "allocated_stock": int(allocations.get(item.pk) or 0),
+            } for item in stocks]
+
+        if request.method == "GET":
+            reason = blocking_reason()
+            return Response({
+                "eligible": not bool(reason), "reason": reason or "",
+                "stocks": rows(),
+            })
+
+        raw_stock_id = request.data.get("stock_id")
+        raw_quantity = request.data.get("initial_quantity")
+        try:
+            if isinstance(raw_stock_id, bool) or isinstance(raw_quantity, bool):
+                raise ValueError()
+            stock_id = int(raw_stock_id)
+            quantity = int(raw_quantity)
+            if str(raw_quantity).strip() != str(quantity) or stock_id <= 0 or quantity < 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise ValidationError({
+                "initial_quantity": "Choose a stock row and a nonnegative whole-number quantity."
+            })
+
+        with transaction.atomic(using=alias):
+            stock = ProductStock.objects.using(alias).select_for_update().filter(
+                pk=stock_id, product_id=product.pk, branch_id=branch.pk,
+            ).first()
+            if stock is None:
+                raise ValidationError({"stock_id": "Stock row not found in this product/branch."})
+            reason = blocking_reason()
+            if reason:
+                raise ValidationError({"initial_quantity": reason})
+            allocated = RackStockAllocation.objects.using(alias).filter(
+                stock_id=stock.pk,
+            ).aggregate(total=Sum("quantity"))["total"] or 0
+            minimum = max(
+                int(stock.reserved_stock), int(stock.damaged_stock), int(allocated)
+            )
+            if quantity < minimum:
+                raise ValidationError({
+                    "initial_quantity": f"Quantity cannot be below {minimum} reserved, damaged or rack-allocated units."
+                })
+            previous = int(stock.current_stock)
+            difference = quantity - previous
+            if difference:
+                variant = None
+                if stock.variant_id is not None:
+                    variant = ProductVariant.objects.using(alias).filter(
+                        pk=stock.variant_id, product_id=product.pk,
+                    ).first()
+                    if variant is None:
+                        raise ValidationError({"stock_id": "Stock variant is missing."})
+                unit_cost = None
+                if difference > 0:
+                    purchase_price = getattr(variant, "purchase_price", None)
+                    if purchase_price is None and not product.has_variants:
+                        base = ProductVariant.objects.using(alias).filter(
+                            product_id=product.pk, is_base=True,
+                        ).first()
+                        purchase_price = getattr(base, "purchase_price", None)
+                    if purchase_price is not None and Decimal(str(purchase_price)) > 0:
+                        unit_cost = Decimal(str(purchase_price))
+                    elif Decimal(str(stock.average_unit_cost_excluding_vat or 0)) <= 0:
+                        raise ValidationError({
+                            "initial_quantity": "Set a positive variant purchase price before increasing opening quantity."
+                        })
+                adjust_stock(
+                    product=product, branch=branch, variant=variant,
+                    quantity=difference, movement_type="ADJUSTMENT",
+                    warehouse=stock.warehouse, performed_by=request.user,
+                    reference_type="OPENING_QTY_CORRECTION",
+                    reference_id=product.pk,
+                    remarks="Initial quantity corrected from product edit before purchases or further stock activity.",
+                    unit_cost=unit_cost,
+                    vat_treatment=product.tax_treatment,
+                    vat_percentage=product.vat_rate,
+                    vat_inclusive=product.vat_inclusive,
+                )
+            # Never mutate rack allocations or inventory in other warehouses.
+            result = {
+                "stock_id": stock.pk, "previous_quantity": previous,
+                "initial_quantity": quantity,
+                "changed": bool(difference),
+            }
+        return Response(result)
+
     def perform_destroy(self, obj):
         if not (obj._state.db or "").startswith("tenant_"):
             raise ValidationError({"branch": "A physical source branch is required."})
@@ -1010,28 +1117,31 @@ class ProductViewSet(ModelViewSet):
         url_path="import",
     )
     def import_products(self, request):
+        from apps.common.branch_access import (
+            can_switch_branches, get_user_branch_id,
+        )
         uploaded_file = request.FILES.get("file")
         branch_id = request.data.get("branch") or request.query_params.get("branch")
 
         if not uploaded_file:
             raise ValidationError({"file": "Upload the product Excel file."})
-
-        if not branch_id:
-            raise ValidationError(
-                {"branch": "Select a branch before importing products."}
-            )
-
-        from apps.branches.models import Branch
-
         try:
-            branch = Branch.objects.get(pk=branch_id)
-        except Branch.DoesNotExist as exc:
-            raise ValidationError({"branch": "Selected branch was not found."}) from exc
+            selected_id = int(branch_id)
+        except (TypeError, ValueError):
+            raise ValidationError({"branch": "Select a physical VAT or NON-VAT branch."})
+        branch = Branch.objects.using("default").filter(
+            pk=selected_id, is_active=True, tax_mode__in=("VAT", "NON_VAT"),
+        ).first()
+        if branch is None:
+            raise ValidationError({"branch": "Select an active physical VAT or NON-VAT branch."})
 
-        selected, _ = _inventory_request_scope(request, require_physical=True)
-        if branch.pk != selected.pk:
-            raise ValidationError({"branch": "Import branch differs from your selected branch."})
+        if not can_switch_branches(request.user):
+            assigned = get_user_branch_id(request.user)
+            if str(assigned or "") != str(branch.pk):
+                from rest_framework.exceptions import PermissionDenied
+                raise PermissionDenied("You can import products only into your assigned branch.")
 
+        # The imported records and their reference data live in this tenant.
         products = import_products_from_workbook(
             request=request,
             branch=branch,

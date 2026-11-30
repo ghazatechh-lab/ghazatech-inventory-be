@@ -312,7 +312,6 @@ def _common_tax_treatment(treatment):
     }[treatment]
 
 
-@routed_atomic
 def _adjust_stock_locked(
     *,
     product,
@@ -354,7 +353,24 @@ def _adjust_stock_locked(
         raise ValueError("Stock quantity cannot be zero.")
 
     normalized_warehouse = str(warehouse or "").strip()
-    using = ensure_catalog_in_branch_db(product, branch, variant=variant)
+    # The outer adjust_stock() transaction owns this connection. In particular,
+    # a product loaded from tenant_vat_2 must never be mirrored or updated in vat.
+    using = _ignored.get("_stock_using")
+    if using is None:
+        using = ensure_catalog_in_branch_db(product, branch, variant=variant)
+    else:
+        if using.startswith("tenant_"):
+            if not Product.objects.using(using).filter(
+                pk=product.pk, branch_id=branch.pk, sku=product.sku,
+            ).exists():
+                raise ValueError("Product is missing or mismatched in tenant schema")
+            if variant is not None and not ProductVariant.objects.using(using).filter(
+                pk=variant.pk, product_id=product.pk,
+            ).exists():
+                raise ValueError("Variant does not belong to this tenant product")
+        else:
+            # Retain the legacy mirror behavior for existing legacy callers.
+            using = ensure_catalog_in_branch_db(product, branch, variant=variant)
 
     stock, _created = ProductStock.objects.using(using).select_for_update().get_or_create(
         product_id=product.pk,
@@ -575,14 +591,27 @@ def resolve_unit_cost_excluding_vat(stock, *, product=None, variant=None):
 
 
 def adjust_stock(*args, **kwargs):
-    """Database-aware stock mutation wrapper.
+    """Mutate stock on the product's physical tenant connection when available.
 
-    PostgreSQL row locks are scoped to a database connection, so the atomic
-    block must use the same alias as the branch's ProductStock table.
+    Legacy/shared products retain the existing database_alias_for_branch path.
+    Never copy a tenant product into an unrelated legacy database.
     """
     branch = kwargs.get("branch")
     if branch is None:
         raise ValueError("branch is required for stock mutation")
-    using = database_alias_for_branch(branch)
+
+    product = kwargs.get("product")
+    source_alias = getattr(getattr(product, "_state", None), "db", None)
+    if source_alias and source_alias.startswith("tenant_"):
+        from apps.branch_data.schema_routing import register_branch_connection
+
+        expected = register_branch_connection(branch.pk, branch.tax_mode)
+        if source_alias != expected or getattr(product, "branch_id", None) != branch.pk:
+            raise ValueError("Product does not belong to the selected tenant branch")
+        using = expected
+    else:
+        using = database_alias_for_branch(branch)
+
     with transaction.atomic(using=using):
-        return _adjust_stock_locked(*args, **kwargs)
+        # All stock and movement writes must use this *same* transaction alias.
+        return _adjust_stock_locked(*args, **kwargs, _stock_using=using)

@@ -135,6 +135,8 @@ class TransferSerializer(serializers.ModelSerializer):
     )
     requested_by_name = serializers.SerializerMethodField()
     approved_by_name = serializers.SerializerMethodField()
+    dispatched_by_name = serializers.SerializerMethodField()
+    received_by_name = serializers.SerializerMethodField()
     item_count = serializers.SerializerMethodField()
     total_quantity = serializers.SerializerMethodField()
 
@@ -178,6 +180,12 @@ class TransferSerializer(serializers.ModelSerializer):
 
     def get_approved_by_name(self, obj):
         return self._user_display_name(obj.approved_by)
+
+    def get_dispatched_by_name(self, obj):
+        return self._user_display_name(obj.dispatched_by)
+
+    def get_received_by_name(self, obj):
+        return self._user_display_name(obj.received_by)
 
     def get_item_count(self, obj):
         prefetched = getattr(
