@@ -350,6 +350,7 @@ class ProductSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
         read_only_fields = [
+            "created_by_username",
             "created_at",
             "updated_at",
             "is_deleted",
@@ -1833,6 +1834,11 @@ class TenantProductSerializer(ProductSerializer):
             validated_data["barcode"] = "GHZ" + secrets.token_hex(6).upper()
         validated_data["branch_id"] = branch.pk
         validated_data.pop("branch", None)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        validated_data["created_by_username"] = (
+            user.get_username() if user and user.is_authenticated else ""
+        )
         with transaction.atomic(using=alias):
             obj = Product.objects.using(alias).create(**validated_data)
             self._save_variants(obj, rows, initial=True)

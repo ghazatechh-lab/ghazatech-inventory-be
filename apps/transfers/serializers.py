@@ -1,3 +1,4 @@
+import uuid
 from decimal import Decimal
 
 from django.db import transaction
@@ -373,13 +374,18 @@ class TransferSerializer(serializers.ModelSerializer):
 
         transfer = StockTransfer.objects.create(
             **validated_data,
-            transfer_number=(f"TR-{timezone.now():%Y%m%d%H%M%S%f}"),
+            transfer_number=(f"TMP-{uuid.uuid4().hex}"),
             requested_by=request.user,
             approved_by=(request.user if admin_created else None),
             approved_at=(timezone.now() if admin_created else None),
             transfer_date=transfer_date,
             status=("APPROVED" if admin_created else "REQUESTED"),
         )
+
+        # Short, human-friendly and collision-free number derived from the PK.
+        # Older transfer numbers remain unchanged for existing document links.
+        transfer.transfer_number = f"TR-{transfer.transfer_date:%y%m%d}-{transfer.pk:05d}"
+        transfer.save(update_fields=["transfer_number"])
 
         transfer_value = Decimal("0.00")
 

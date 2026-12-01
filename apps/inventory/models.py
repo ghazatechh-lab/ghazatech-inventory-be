@@ -71,6 +71,8 @@ class Product(TimeStampedModel, SoftDeleteModel):
         ("NON_VAT", "Non-VAT"),
     ]
 
+    # Immutable creator username snapshot; auth users live outside physical tenant schemas.
+    created_by_username = models.CharField(max_length=150, blank=True, default="", editable=False)
     product_name = models.CharField(max_length=250)
     sku = models.CharField(max_length=80)
     barcode = models.CharField(max_length=100, null=True, blank=True)
