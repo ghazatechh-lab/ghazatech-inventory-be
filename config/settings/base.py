@@ -223,6 +223,10 @@ CELERY_BROKER_URL = env(
 CELERY_RESULT_BACKEND = CELERY_BROKER_URL
 
 CELERY_BEAT_SCHEDULE = {
+    "retry-pending-activity-notifications": {
+        "task": "apps.notifications.tasks.retry_pending_activity",
+        "schedule": 30.0,
+    },
     "check-employee-documents-daily": {
         "task": ("apps.hrms.tasks." "check_document_expiry"),
         "schedule": 86400,

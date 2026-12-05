@@ -1,3 +1,4 @@
+from apps.audit_logs.bulk_history import audited_bulk_create
 import json
 import secrets
 
@@ -1565,7 +1566,7 @@ class TenantProductSerializer(ProductSerializer):
                 productvariant_id=variant.pk, rack_id__in=removed
             ).delete()
         if added:
-            through.objects.using(alias).bulk_create(
+            audited_bulk_create(through.objects.using(alias), 
                 [
                     through(productvariant_id=variant.pk, rack_id=rack_id)
                     for rack_id in sorted(added)
@@ -1651,7 +1652,7 @@ class TenantProductSerializer(ProductSerializer):
                 if sum(incoming.values()) > physical:
                     raise serializers.ValidationError({"rack_quantities": f"Only {physical} physical units exist in this warehouse; rack quantities cannot create stock."})
                 RackStockAllocation.objects.using(alias).filter(stock_id=stock.pk).delete()
-                RackStockAllocation.objects.using(alias).bulk_create([
+                audited_bulk_create(RackStockAllocation.objects.using(alias), [
                     RackStockAllocation(stock_id=stock.pk, rack_id=rack_id, quantity=q)
                     for rack_id, q in incoming.items() if q > 0
                 ])
@@ -1704,7 +1705,7 @@ class TenantProductSerializer(ProductSerializer):
                         raise serializers.ValidationError({'racks': 'Select active racks in this physical branch.'})
                     if any(value < 0 for value in allocation.values()) or set(allocation) != rack_ids or sum(allocation.values()) != int(qty):
                         raise serializers.ValidationError({'rack_quantities': 'Assign the entire initial quantity across the selected racks.'})
-                    RackStockAllocation.objects.using(alias).bulk_create([
+                    audited_bulk_create(RackStockAllocation.objects.using(alias), [
                         RackStockAllocation(stock_id=stock.pk, rack_id=rack_id, quantity=amount)
                         for rack_id, amount in allocation.items() if amount
                     ])

@@ -106,6 +106,11 @@ def create_recovery_record(instance, user=None, reason="", request=None):
         reason=reason,
         before_values=snapshot,
     )
+    # Employee deletion is represented by Recovery Centre state, not a model
+    # delete or is_deleted flag. Record that event explicitly.
+    if instance._meta.label_lower == "hrms.employee":
+        from apps.audit_logs.record_history import schedule_event
+        schedule_event(instance, source_db, "DELETED", commit_using=record._state.db or "default")
     return record
 
 

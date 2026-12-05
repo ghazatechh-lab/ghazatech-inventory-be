@@ -4,6 +4,6 @@ from .serializers import AuditLogSerializer
 
 
 class AuditLogViewSet(ReadOnlyModelViewSet):
-    queryset = AuditLog.objects.all()
+    queryset = AuditLog.objects.exclude(module="model_history")
     serializer_class = AuditLogSerializer
     filterset_fields = ["user", "branch", "module", "action", "created_at"]

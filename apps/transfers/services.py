@@ -4,6 +4,7 @@ Default DB owns workflow state; tenant DBs own balances/movements. We cannot
 atomically commit two PostgreSQL databases. Each tenant movement therefore has
 an idempotency key so retry can finish an interrupted operation safely.
 """
+from apps.audit_logs.bulk_history import audited_update
 from decimal import Decimal
 from uuid import uuid4
 
@@ -123,7 +124,7 @@ def _destination_product(source_product, destination_branch, destination_alias):
         if not product.is_active:
             raise serializers.ValidationError({"items": f"Destination SKU {source_product.sku} is inactive."})
         if source_image_name and not product.product_image:
-            Product.objects.using(destination_alias).filter(pk=product.pk).update(
+            audited_update(Product.objects.using(destination_alias).filter(pk=product.pk), 
                 product_image=source_image_name
             )
             product.product_image.name = source_image_name

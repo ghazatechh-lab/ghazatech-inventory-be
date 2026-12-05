@@ -1,3 +1,4 @@
+from apps.audit_logs.bulk_history import audited_update
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.conf import settings
@@ -76,7 +77,7 @@ class BranchViewSet(ModelViewSet):
             from apps.branch_data.provisioning import provision_physical_branch
             provision_physical_branch(branch.pk)
         except Exception as exc:
-            Branch.objects.using("default").filter(pk=branch.pk).update(is_active=False)
+            audited_update(Branch.objects.using("default").filter(pk=branch.pk), is_active=False)
             raise APIException(
                 f"Branch {branch.pk} was saved inactive: schema provisioning failed. "
                 f"Fix provisioning before retrying. Details: {exc}"
@@ -151,7 +152,7 @@ class BranchViewSet(ModelViewSet):
                             ]
                         )
                 else:
-                    related_objects.update(
+                    audited_update(related_objects, 
                         **{
                             field.name: None,
                         }

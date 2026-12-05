@@ -157,6 +157,10 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 {"detail": "This record type does not support recovery."}
             )
 
+        if record.module == "hrms" and record.model_name == "employee":
+            from apps.audit_logs.record_history import schedule_event
+            schedule_event(instance, instance._state.db or "default", "RESTORED", commit_using=record._state.db or "default")
+
         record.status = RecoveryRecord.STATUS_RESTORED
         record.restored_at = timezone.now()
         record.restored_by = user

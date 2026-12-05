@@ -663,6 +663,11 @@ PERMISSION_GROUPS = [
                 "actions": ["view", "export"],
             },
             {
+                "resource": "record_history",
+                "label": "Record History (Added, Updated & Deleted)",
+                "actions": ["view"],
+            },
+            {
                 "resource": "settings",
                 "label": "System Settings",
                 "actions": ["view", "edit"],

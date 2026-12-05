@@ -16,3 +16,10 @@ class Notification(TimeStampedModel):
     is_read = models.BooleanField(default=False)
     related_model = models.CharField(max_length=100, blank=True)
     related_object_id = models.CharField(max_length=100, blank=True)
+
+
+class ActivityNotificationOutbox(models.Model):
+    """Durable central queue for committed record-history events."""
+    event = models.OneToOneField("audit_logs.AuditLog", on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+    delivered_at = models.DateTimeField(null=True, blank=True, db_index=True)

@@ -1,3 +1,4 @@
+from apps.audit_logs.bulk_history import audited_bulk_update
 from django.db import models, transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -294,7 +295,7 @@ class StockTransferViewSet(DefaultCombinedBranchRequestMixin, ModelViewSet):
                 raise serializers.ValidationError({'racks': 'Cannot change a source rack after dispatch.'})
             item.source_rack_id = rack_id
         with transaction.atomic(using='default'):
-            StockTransferItem.objects.using('default').bulk_update(items, ['source_rack_id'])
+            audited_bulk_update(StockTransferItem.objects.using('default'), items, ['source_rack_id'])
         transfer = dispatch_transfer_service(transfer, request.user)
         return ok(
             TransferSerializer(transfer, context={"request": request}).data,
@@ -405,7 +406,7 @@ class StockTransferViewSet(DefaultCombinedBranchRequestMixin, ModelViewSet):
                 raise serializers.ValidationError({'racks': 'Destination rack cannot change after receiving has started.'})
             item.destination_rack_id = rack_id
         with transaction.atomic(using='default'):
-            StockTransferItem.objects.using('default').bulk_update(items, ['destination_rack_id'])
+            audited_bulk_update(StockTransferItem.objects.using('default'), items, ['destination_rack_id'])
         transfer = receive(transfer, request.user)
         return ok(
             TransferSerializer(transfer, context={"request": request}).data,

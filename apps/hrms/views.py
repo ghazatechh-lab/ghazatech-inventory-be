@@ -1,3 +1,4 @@
+from apps.audit_logs.bulk_history import audited_bulk_update
 import csv
 from datetime import date, timedelta
 from decimal import Decimal
@@ -1631,7 +1632,7 @@ class PayrollRunViewSet(BaseViewSet):
             # Remove duplicate model objects before bulk update.
             deduped_advances = {item.pk: item for item in advance_rows_to_update}
 
-            SalaryAdvance.objects.bulk_update(
+            audited_bulk_update(SalaryAdvance.objects, 
                 list(deduped_advances.values()),
                 [
                     "remaining_amount",

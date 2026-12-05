@@ -3,6 +3,7 @@
 This is not a global transaction: PostgreSQL DDL and the control database cannot
 commit atomically together. Failed provisioning keeps the branch disabled.
 """
+from apps.audit_logs.bulk_history import audited_update
 from django.core.management import call_command
 from django.db import connections, transaction
 
@@ -36,7 +37,7 @@ def provision_physical_branch(branch_id):
             )
 
     # Legacy initialization requires the branch to be active momentarily.
-    Branch.objects.using("default").filter(pk=branch.pk).update(is_active=True)
+    audited_update(Branch.objects.using("default").filter(pk=branch.pk), is_active=True)
     try:
         call_command("migrate_branch_schema", branch.pk, apply=True)
         call_command("initialize_branch_schema", branch.pk, apply=True)
@@ -56,10 +57,10 @@ def provision_physical_branch(branch_id):
                 defaults={**expected, "is_master_inventory": False,
                           "show_combined_reports": True, "is_active": True},
             )
-            Branch.objects.using("default").filter(pk=branch.pk).update(is_active=True)
+            audited_update(Branch.objects.using("default").filter(pk=branch.pk), is_active=True)
         clear_branch_database_cache()
     except Exception:
-        Branch.objects.using("default").filter(pk=branch.pk).update(is_active=False)
+        audited_update(Branch.objects.using("default").filter(pk=branch.pk), is_active=False)
         BranchDatabaseProfile.objects.using("default").filter(branch_id=branch.pk).update(is_active=False)
         clear_branch_database_cache()
         raise

@@ -1,3 +1,4 @@
+from apps.audit_logs.bulk_history import audited_bulk_create
 from decimal import Decimal
 
 from django.db import transaction
@@ -89,7 +90,7 @@ class ServiceJobSerializer(serializers.ModelSerializer):
         if charges is None:
             return
         instance.charges.all().delete()
-        ServiceCharge.objects.bulk_create(
+        audited_bulk_create(ServiceCharge.objects, 
             [ServiceCharge(service_job=instance, **item) for item in charges]
         )
 

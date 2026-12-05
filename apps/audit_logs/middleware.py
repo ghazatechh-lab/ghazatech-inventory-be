@@ -2,6 +2,8 @@
 import logging
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from .actor_tracking import annotate_response, record_event
+from .record_history import request_context
+from .history_identity import annotate_history_identity
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +17,25 @@ class AuditMiddleware:
         return annotate_response(request, response)
 
     def __call__(self, request):
+        token = request_context.set(request)
+        try:
+            return self._handle(request)
+        finally:
+            request_context.reset(token)
+
+    def process_template_response(self, request, response):
+        # DRF data must be enriched before rendering, not after bytes are sent.
+        if request.method == "GET" and 200 <= response.status_code < 300:
+            try:
+                context = getattr(response, "renderer_context", None) or {}
+                drf_request = context.get("request")
+                if drf_request is not None:
+                    annotate_history_identity(drf_request, response, context.get("view"))
+            except Exception:
+                logger.exception("Record history identity enrichment failed")
+        return response
+
+    def _handle(self, request):
         response = self.get_response(request)
         if not request.path.startswith('/api/') or not (200 <= response.status_code < 300):
             return response
