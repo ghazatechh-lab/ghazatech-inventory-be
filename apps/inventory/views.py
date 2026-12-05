@@ -7,7 +7,8 @@ from django.utils import timezone
 from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
-from rest_framework.viewsets import (    ReadOnlyModelViewSet,
+from rest_framework.viewsets import (
+    ReadOnlyModelViewSet,
 )
 from apps.audit_logs.viewsets import AuditedModelViewSet as ModelViewSet
 
@@ -95,15 +96,22 @@ class TenantCatalogMixin:
         """Record the actual DRF-authenticated editor after a successful tenant save."""
         import logging
         from apps.audit_logs.models import AuditLog
+
         actor = getattr(self.request, "user", None)
-        if not getattr(actor, "is_authenticated", False) or not getattr(actor, "pk", None):
+        if not getattr(actor, "is_authenticated", False) or not getattr(
+            actor, "pk", None
+        ):
             logging.getLogger(__name__).warning(
-                "Catalog audit: authenticated actor unavailable for %s %s", action, obj.pk
+                "Catalog audit: authenticated actor unavailable for %s %s",
+                action,
+                obj.pk,
             )
             return
         branch, alias = _inventory_request_scope(self.request, require_physical=True)
         if obj._state.db != alias:
-            raise ValidationError({"branch": "Catalog audit branch does not match the saved tenant."})
+            raise ValidationError(
+                {"branch": "Catalog audit branch does not match the saved tenant."}
+            )
         path = "/api/categories/" if isinstance(obj, Category) else "/api/brands/"
         try:
             AuditLog.objects.using("default").create(
@@ -118,7 +126,10 @@ class TenantCatalogMixin:
         except Exception:
             logging.getLogger(__name__).exception(
                 "Catalog audit write FAILED: %s branch=%s id=%s actor=%s",
-                path, branch.pk, obj.pk, actor.pk,
+                path,
+                branch.pk,
+                obj.pk,
+                actor.pk,
             )
 
     def finalize_response(self, request, response, *args, **kwargs):
@@ -127,10 +138,14 @@ class TenantCatalogMixin:
         if request.method == "GET" and 200 <= response.status_code < 300:
             try:
                 from apps.audit_logs.middleware import AuditMiddleware
+
                 AuditMiddleware(lambda unused: response)._annotate(request, response)
             except Exception:
                 import logging
-                logging.getLogger(__name__).exception("Catalog actor response annotation failed")
+
+                logging.getLogger(__name__).exception(
+                    "Catalog actor response annotation failed"
+                )
         return response
 
     def list(self, request, *args, **kwargs):
@@ -322,7 +337,9 @@ class RackViewSet(ModelViewSet):
         # _rack_post_branch_selection_fix: respect the rack form branch selection
         selected_branch_id = self.request.data.get("branch")
         if selected_branch_id is None or str(selected_branch_id).strip() == "":
-            branch, alias = _inventory_request_scope(self.request, require_physical=True)
+            branch, alias = _inventory_request_scope(
+                self.request, require_physical=True
+            )
         else:
             try:
                 if isinstance(selected_branch_id, bool):
@@ -332,17 +349,32 @@ class RackViewSet(ModelViewSet):
                     raise ValueError()
             except (TypeError, ValueError):
                 raise ValidationError({"branch": "Select a valid physical branch."})
-            branch = Branch.objects.using("default").filter(
-                pk=selected_branch_pk, is_active=True, tax_mode__in=("VAT", "NON_VAT")
-            ).first()
+            branch = (
+                Branch.objects.using("default")
+                .filter(
+                    pk=selected_branch_pk,
+                    is_active=True,
+                    tax_mode__in=("VAT", "NON_VAT"),
+                )
+                .first()
+            )
             if branch is None:
-                raise ValidationError({"branch": "Select an active physical VAT or NON-VAT branch."})
+                raise ValidationError(
+                    {"branch": "Select an active physical VAT or NON-VAT branch."}
+                )
             # Prevent cross-branch writes by non-admin users.
             if not self.request.user.is_superuser:
-                scoped_branch, _ = _inventory_request_scope(self.request, require_physical=True)
+                scoped_branch, _ = _inventory_request_scope(
+                    self.request, require_physical=True
+                )
                 if scoped_branch.pk != branch.pk:
-                    raise ValidationError({"branch": "Selected branch does not match your authorized branch."})
+                    raise ValidationError(
+                        {
+                            "branch": "Selected branch does not match your authorized branch."
+                        }
+                    )
             from apps.branch_data.schema_routing import register_branch_connection
+
             alias = register_branch_connection(branch.pk, branch.tax_mode)
         requested = serializer.validated_data.get("branch")
         if requested is not None and requested.pk != branch.pk:
@@ -356,10 +388,14 @@ class RackViewSet(ModelViewSet):
             is_active=serializer.validated_data.get("is_active", True),
         )
         # _rack_create_tenant_duplicate_check
-        if Rack.objects.using(alias).filter(
-            branch_id=branch.pk, rack_code=rack.rack_code
-        ).exists():
-            raise ValidationError({"rack_code": "This rack code already exists in the selected branch."})
+        if (
+            Rack.objects.using(alias)
+            .filter(branch_id=branch.pk, rack_code=rack.rack_code)
+            .exists()
+        ):
+            raise ValidationError(
+                {"rack_code": "This rack code already exists in the selected branch."}
+            )
         rack.save(using=alias)
         serializer.instance = rack
 
@@ -391,7 +427,7 @@ class RackAllocationViewSet(ReadOnlyModelViewSet):
     def get_queryset(self):
         return RackStockAllocation.objects.none()
 
-    @action(detail=False, methods=['post'], url_path='assign-unallocated')
+    @action(detail=False, methods=["post"], url_path="assign-unallocated")
     def assign_unallocated(self, request):
         """Assign legacy unallocated stock to an explicitly selected rack.
 
@@ -402,44 +438,72 @@ class RackAllocationViewSet(ReadOnlyModelViewSet):
         from django.db.models import Sum
         from apps.branch_data.schema_routing import register_branch_connection
         from .rack_ops import rack_for_branch
+
         if not request.user.is_superuser:
-            raise PermissionDenied('Only administrators can reconcile unallocated stock.')
+            raise PermissionDenied(
+                "Only administrators can reconcile unallocated stock."
+            )
         try:
-            branch_id = int(request.data.get('branch'))
-            stock_id = int(request.data.get('stock_id'))
-            rack_id = int(request.data.get('rack_id'))
-            qty = int(request.data.get('quantity'))
-            if qty <= 0: raise ValueError()
+            branch_id = int(request.data.get("branch"))
+            stock_id = int(request.data.get("stock_id"))
+            rack_id = int(request.data.get("rack_id"))
+            qty = int(request.data.get("quantity"))
+            if qty <= 0:
+                raise ValueError()
         except (TypeError, ValueError):
-            raise ValidationError({'quantity': 'Select branch, stock, rack and positive whole-number quantity.'})
-        branch = Branch.objects.using('default').filter(
-            pk=branch_id, tax_mode__in=['VAT', 'NON_VAT'], is_active=True
-        ).first()
+            raise ValidationError(
+                {
+                    "quantity": "Select branch, stock, rack and positive whole-number quantity."
+                }
+            )
+        branch = (
+            Branch.objects.using("default")
+            .filter(pk=branch_id, tax_mode__in=["VAT", "NON_VAT"], is_active=True)
+            .first()
+        )
         if not branch:
-            raise ValidationError({'branch': 'Select an active physical branch.'})
+            raise ValidationError({"branch": "Select an active physical branch."})
         alias = register_branch_connection(branch.pk, branch.tax_mode)
         with transaction.atomic(using=alias):
-            stock = ProductStock.objects.using(alias).select_for_update().filter(
-                pk=stock_id, branch_id=branch.pk
-            ).first()
+            stock = (
+                ProductStock.objects.using(alias)
+                .select_for_update()
+                .filter(pk=stock_id, branch_id=branch.pk)
+                .first()
+            )
             if not stock:
-                raise ValidationError({'stock_id': 'Stock not found in the selected branch.'})
+                raise ValidationError(
+                    {"stock_id": "Stock not found in the selected branch."}
+                )
             rack_for_branch(alias, branch.pk, rack_id)
-            assigned = RackStockAllocation.objects.using(alias).filter(stock_id=stock.pk).aggregate(
-                total=Sum('quantity')
-            )['total'] or 0
+            assigned = (
+                RackStockAllocation.objects.using(alias)
+                .filter(stock_id=stock.pk)
+                .aggregate(total=Sum("quantity"))["total"]
+                or 0
+            )
             unallocated = int(stock.current_stock) - int(assigned)
             if qty > unallocated:
-                raise ValidationError({'quantity': f'Only {unallocated} unallocated units remain.'})
+                raise ValidationError(
+                    {"quantity": f"Only {unallocated} unallocated units remain."}
+                )
             allocation, _ = RackStockAllocation.objects.using(alias).get_or_create(
-                stock_id=stock.pk, rack_id=rack_id, defaults={'quantity': 0}
+                stock_id=stock.pk, rack_id=rack_id, defaults={"quantity": 0}
             )
             allocation.quantity += qty
-            allocation.save(using=alias, update_fields=['quantity', 'updated_at'])
-        return Response({'success': True, 'message': f'{qty} units allocated to the selected rack.',
-                         'data': {'stock_id': stock_id, 'unallocated_quantity': unallocated - qty}})
+            allocation.save(using=alias, update_fields=["quantity", "updated_at"])
+        return Response(
+            {
+                "success": True,
+                "message": f"{qty} units allocated to the selected rack.",
+                "data": {
+                    "stock_id": stock_id,
+                    "unallocated_quantity": unallocated - qty,
+                },
+            }
+        )
 
-    @action(detail=False, methods=['put'], url_path='set-rack-quantity')
+    @action(detail=False, methods=["put"], url_path="set-rack-quantity")
     def set_rack_quantity(self, request):
         """Set the absolute quantity at one rack, without creating physical stock.
 
@@ -451,62 +515,89 @@ class RackAllocationViewSet(ReadOnlyModelViewSet):
         from apps.branch_data.schema_routing import register_branch_connection
         from .rack_ops import rack_for_branch, validate_rack_quantity
 
-        if not request.user or not request.user.is_authenticated or not request.user.is_superuser:
-            raise PermissionDenied('Only administrators may change rack allocations.')
+        if (
+            not request.user
+            or not request.user.is_authenticated
+            or not request.user.is_superuser
+        ):
+            raise PermissionDenied("Only administrators may change rack allocations.")
         try:
-            branch_id = int(request.data.get('branch'))
-            stock_id = int(request.data.get('stock_id'))
-            rack_id = int(request.data.get('rack_id'))
-            raw_quantity = request.data.get('quantity')
-            if isinstance(raw_quantity, bool) or str(raw_quantity).strip() != str(int(raw_quantity)):
+            branch_id = int(request.data.get("branch"))
+            stock_id = int(request.data.get("stock_id"))
+            rack_id = int(request.data.get("rack_id"))
+            raw_quantity = request.data.get("quantity")
+            if isinstance(raw_quantity, bool) or str(raw_quantity).strip() != str(
+                int(raw_quantity)
+            ):
                 raise ValueError()
             quantity = int(raw_quantity)
             if quantity < 0:
                 raise ValueError()
         except (TypeError, ValueError):
-            raise ValidationError({'detail': 'branch, stock_id, rack_id and a nonnegative whole-number quantity are required.'})
+            raise ValidationError(
+                {
+                    "detail": "branch, stock_id, rack_id and a nonnegative whole-number quantity are required."
+                }
+            )
 
-        branch = Branch.objects.using('default').filter(
-            pk=branch_id, is_active=True, tax_mode__in=['VAT', 'NON_VAT']
-        ).first()
+        branch = (
+            Branch.objects.using("default")
+            .filter(pk=branch_id, is_active=True, tax_mode__in=["VAT", "NON_VAT"])
+            .first()
+        )
         if branch is None:
-            raise ValidationError({'branch': 'Select an active physical branch.'})
+            raise ValidationError({"branch": "Select an active physical branch."})
         alias = register_branch_connection(branch.pk, branch.tax_mode)
 
         with transaction.atomic(using=alias):
-            stock = ProductStock.objects.using(alias).select_for_update().filter(
-                pk=stock_id, branch_id=branch.pk
-            ).first()
+            stock = (
+                ProductStock.objects.using(alias)
+                .select_for_update()
+                .filter(pk=stock_id, branch_id=branch.pk)
+                .first()
+            )
             if stock is None:
-                raise ValidationError({'stock_id': 'Stock not found in selected branch.'})
+                raise ValidationError(
+                    {"stock_id": "Stock not found in selected branch."}
+                )
             rack = rack_for_branch(alias, branch.pk, rack_id)
-            allocations = list(RackStockAllocation.objects.using(alias).filter(stock_id=stock.pk))
-            other_total = sum(int(item.quantity) for item in allocations if item.rack_id != rack.pk)
+            allocations = list(
+                RackStockAllocation.objects.using(alias).filter(stock_id=stock.pk)
+            )
+            other_total = sum(
+                int(item.quantity) for item in allocations if item.rack_id != rack.pk
+            )
             validate_rack_quantity(quantity, other_total, stock.current_stock)
-            existing = next((item for item in allocations if item.rack_id == rack.pk), None)
+            existing = next(
+                (item for item in allocations if item.rack_id == rack.pk), None
+            )
             if existing:
                 if quantity == 0:
                     existing.delete(using=alias)
                 elif existing.quantity != quantity:
                     existing.quantity = quantity
-                    existing.save(using=alias, update_fields=['quantity', 'updated_at'])
+                    existing.save(using=alias, update_fields=["quantity", "updated_at"])
             elif quantity:
                 RackStockAllocation.objects.using(alias).create(
                     stock_id=stock.pk, rack_id=rack.pk, quantity=quantity
                 )
             assigned = other_total + quantity
-            return Response({
-                'success': True,
-                'message': 'Rack quantity updated without changing physical stock.',
-                'data': {
-                    'branch_code': branch.branch_code, 'stock_id': stock.pk,
-                    'rack_id': rack.pk, 'rack_code': rack.rack_code,
-                    'rack_quantity': quantity,
-                    'physical_quantity': stock.current_stock,
-                    'allocated_quantity': assigned,
-                    'unallocated_quantity': int(stock.current_stock) - assigned,
-                },
-            })
+            return Response(
+                {
+                    "success": True,
+                    "message": "Rack quantity updated without changing physical stock.",
+                    "data": {
+                        "branch_code": branch.branch_code,
+                        "stock_id": stock.pk,
+                        "rack_id": rack.pk,
+                        "rack_code": rack.rack_code,
+                        "rack_quantity": quantity,
+                        "physical_quantity": stock.current_stock,
+                        "allocated_quantity": assigned,
+                        "unallocated_quantity": int(stock.current_stock) - assigned,
+                    },
+                }
+            )
 
     @action(detail=False, methods=["get", "put"], url_path="for-stock")
     def for_stock(self, request):
@@ -526,6 +617,7 @@ class RackAllocationViewSet(ReadOnlyModelViewSet):
         if not branch.is_active or branch.tax_mode not in ("VAT", "NON_VAT"):
             raise ValidationError({"branch_code": "Select an active physical branch."})
         from apps.branch_data.schema_routing import register_branch_connection
+
         alias = register_branch_connection(branch.pk, branch.tax_mode)
         # Reject colliding numeric IDs by verifying SKU against physical stock product.
         with transaction.atomic(using=alias):
@@ -711,7 +803,9 @@ class ConsolidatedProductReadSerializer(TenantProductSerializer):
             key = str(stock_variant_ids[allocation.stock_id] or "base")
             rack_values = allocation_map.setdefault(key, {})
             rack_id = str(allocation.rack_id)
-            rack_values[rack_id] = rack_values.get(rack_id, 0) + int(allocation.quantity)
+            rack_values[rack_id] = rack_values.get(rack_id, 0) + int(
+                allocation.quantity
+            )
         data["rack_allocations_by_variant"] = allocation_map
         data["rack_allocations"] = [
             {
@@ -728,9 +822,13 @@ class ConsolidatedProductReadSerializer(TenantProductSerializer):
         # modifying physical inventory or producing movements.
         data["allocated_quantity"] = sum(int(a.quantity) for a in allocation_rows)
         data["physical_quantity"] = sum(int(stock.current_stock) for stock in stocks)
-        data["unallocated_quantity"] = data["physical_quantity"] - data["allocated_quantity"]
+        data["unallocated_quantity"] = (
+            data["physical_quantity"] - data["allocated_quantity"]
+        )
         if allocation_rows:
-            data["rack_code"] = ", ".join(sorted({a.rack.rack_code for a in allocation_rows}))
+            data["rack_code"] = ", ".join(
+                sorted({a.rack.rack_code for a in allocation_rows})
+            )
         data["stocks"] = [
             {
                 "id": stock.pk,
@@ -782,6 +880,30 @@ class ProductViewSet(ModelViewSet):
         "is_active",
     ]
 
+    @staticmethod
+    def _filter_catalogue_names(queryset, params):
+        """Resolve catalogue names to IDs inside the product's physical tenant."""
+
+        def normalize(value):
+            return " ".join(str(value or "").split()).casefold()
+
+        alias = queryset.db
+        for field, model in (("brand", Brand), ("category", Category)):
+            name = normalize(params.get(f"{field}_name"))
+            if not name:
+                continue
+
+            matching_ids = [
+                pk
+                for pk, label in model.objects.using(alias).values_list("pk", "name")
+                if normalize(label) == name
+            ]
+            if not matching_ids:
+                return queryset.none()
+            queryset = queryset.filter(**{f"{field}_id__in": matching_ids})
+
+        return queryset
+
     def list(self, request, *args, **kwargs):
         branch, alias = _inventory_request_scope(request)
         if branch is not None and alias is None:
@@ -808,11 +930,15 @@ class ProductViewSet(ModelViewSet):
                         Q(product_name__icontains=search)
                         | Q(sku__icontains=search)
                         | Q(barcode__icontains=search)
+                        | Q(compatible_models__icontains=search)
                     )
                 if brand:
                     qs = qs.filter(brand_id=brand)
+
                 if category:
                     qs = qs.filter(category_id=category)
+
+                qs = self._filter_catalogue_names(qs, request.query_params)
                 for product in qs.order_by("pk"):
                     record = ConsolidatedProductReadSerializer(
                         product,
@@ -950,6 +1076,9 @@ class ProductViewSet(ModelViewSet):
         if rack_id:
             queryset = queryset.filter(variants__racks_id=rack_id).distinct()
 
+        if self.action in {"list", "export_products"}:
+            queryset = self._filter_catalogue_names(queryset, self.request.query_params)
+
         return queryset.order_by("product_name", "pk")
 
     @action(detail=True, methods=["get", "patch"], url_path="initial-quantity")
@@ -963,60 +1092,96 @@ class ProductViewSet(ModelViewSet):
         from django.db.models import Sum
         from rest_framework.exceptions import PermissionDenied
         from apps.common.branch_access import (
-            can_switch_branches, get_user_branch_id, user_has_permission,
+            can_switch_branches,
+            get_user_branch_id,
+            user_has_permission,
         )
         from apps.purchases.models import PurchaseOrderItem, GoodsReceivedItem
 
         branch, alias = _inventory_request_scope(request, require_physical=True)
         if not can_switch_branches(request.user):
             if str(get_user_branch_id(request.user) or "") != str(branch.pk):
-                raise PermissionDenied("You can edit stock only in your assigned branch.")
+                raise PermissionDenied(
+                    "You can edit stock only in your assigned branch."
+                )
         if request.method == "PATCH" and not (
             user_has_permission(request.user, "inventory.products.edit")
             and user_has_permission(request.user, "inventory.adjustments.create")
         ):
-            raise PermissionDenied("Product edit and stock adjustment permissions are required.")
+            raise PermissionDenied(
+                "Product edit and stock adjustment permissions are required."
+            )
 
         product = self.get_object()  # Tenant-scoped, also checks object permissions.
         if product._state.db != alias or product.branch_id != branch.pk:
-            raise ValidationError({"branch": "Product does not belong to the selected branch."})
+            raise ValidationError(
+                {"branch": "Product does not belong to the selected branch."}
+            )
 
         def blocking_reason():
             # Do not revise opening quantities after purchasing or any later
             # activity (sale, return, transfer, adjustment, etc.). Enforce this
             # across all variants and warehouses of the product.
-            if (PurchaseOrderItem.objects.using(alias).filter(product_id=product.pk).exists()
-                    or GoodsReceivedItem.objects.using(alias).filter(product_id=product.pk).exists()):
+            if (
+                PurchaseOrderItem.objects.using(alias)
+                .filter(product_id=product.pk)
+                .exists()
+                or GoodsReceivedItem.objects.using(alias)
+                .filter(product_id=product.pk)
+                .exists()
+            ):
                 return "A purchase record exists. Use Stock Adjustments or GRN instead."
-            if StockMovement.objects.using(alias).filter(
-                product_id=product.pk, branch_id=branch.pk,
-            ).exclude(movement_type="OPENING").exclude(reference_type="OPENING_QTY_CORRECTION").exists():
+            if (
+                StockMovement.objects.using(alias)
+                .filter(
+                    product_id=product.pk,
+                    branch_id=branch.pk,
+                )
+                .exclude(movement_type="OPENING")
+                .exclude(reference_type="OPENING_QTY_CORRECTION")
+                .exists()
+            ):
                 return "Stock activity after opening exists. Use Stock Adjustments instead."
             return None
 
         def rows():
-            stocks = list(ProductStock.objects.using(alias).filter(
-                product_id=product.pk, branch_id=branch.pk,
-            ).order_by("pk"))
-            allocations = dict(RackStockAllocation.objects.using(alias)
+            stocks = list(
+                ProductStock.objects.using(alias)
+                .filter(
+                    product_id=product.pk,
+                    branch_id=branch.pk,
+                )
+                .order_by("pk")
+            )
+            allocations = dict(
+                RackStockAllocation.objects.using(alias)
                 .filter(stock_id__in=[s.pk for s in stocks])
-                .values("stock_id").annotate(total=Sum("quantity"))
-                .values_list("stock_id", "total"))
-            return [{
-                "stock_id": item.pk, "variant_id": item.variant_id,
-                "warehouse": item.warehouse,
-                "current_stock": int(item.current_stock),
-                "reserved_stock": int(item.reserved_stock),
-                "damaged_stock": int(item.damaged_stock),
-                "allocated_stock": int(allocations.get(item.pk) or 0),
-            } for item in stocks]
+                .values("stock_id")
+                .annotate(total=Sum("quantity"))
+                .values_list("stock_id", "total")
+            )
+            return [
+                {
+                    "stock_id": item.pk,
+                    "variant_id": item.variant_id,
+                    "warehouse": item.warehouse,
+                    "current_stock": int(item.current_stock),
+                    "reserved_stock": int(item.reserved_stock),
+                    "damaged_stock": int(item.damaged_stock),
+                    "allocated_stock": int(allocations.get(item.pk) or 0),
+                }
+                for item in stocks
+            ]
 
         if request.method == "GET":
             reason = blocking_reason()
-            return Response({
-                "eligible": not bool(reason), "reason": reason or "",
-                "stocks": rows(),
-            })
+            return Response(
+                {
+                    "eligible": not bool(reason),
+                    "reason": reason or "",
+                    "stocks": rows(),
+                }
+            )
 
         raw_stock_id = request.data.get("stock_id")
         raw_quantity = request.data.get("initial_quantity")
@@ -1025,60 +1190,98 @@ class ProductViewSet(ModelViewSet):
                 raise ValueError()
             stock_id = int(raw_stock_id)
             quantity = int(raw_quantity)
-            if str(raw_quantity).strip() != str(quantity) or stock_id <= 0 or quantity < 0:
+            if (
+                str(raw_quantity).strip() != str(quantity)
+                or stock_id <= 0
+                or quantity < 0
+            ):
                 raise ValueError()
         except (TypeError, ValueError):
-            raise ValidationError({
-                "initial_quantity": "Choose a stock row and a nonnegative whole-number quantity."
-            })
+            raise ValidationError(
+                {
+                    "initial_quantity": "Choose a stock row and a nonnegative whole-number quantity."
+                }
+            )
 
         with transaction.atomic(using=alias):
-            stock = ProductStock.objects.using(alias).select_for_update().filter(
-                pk=stock_id, product_id=product.pk, branch_id=branch.pk,
-            ).first()
+            stock = (
+                ProductStock.objects.using(alias)
+                .select_for_update()
+                .filter(
+                    pk=stock_id,
+                    product_id=product.pk,
+                    branch_id=branch.pk,
+                )
+                .first()
+            )
             if stock is None:
-                raise ValidationError({"stock_id": "Stock row not found in this product/branch."})
+                raise ValidationError(
+                    {"stock_id": "Stock row not found in this product/branch."}
+                )
             reason = blocking_reason()
             if reason:
                 raise ValidationError({"initial_quantity": reason})
-            allocated = RackStockAllocation.objects.using(alias).filter(
-                stock_id=stock.pk,
-            ).aggregate(total=Sum("quantity"))["total"] or 0
+            allocated = (
+                RackStockAllocation.objects.using(alias)
+                .filter(
+                    stock_id=stock.pk,
+                )
+                .aggregate(total=Sum("quantity"))["total"]
+                or 0
+            )
             minimum = max(
                 int(stock.reserved_stock), int(stock.damaged_stock), int(allocated)
             )
             if quantity < minimum:
-                raise ValidationError({
-                    "initial_quantity": f"Quantity cannot be below {minimum} reserved, damaged or rack-allocated units."
-                })
+                raise ValidationError(
+                    {
+                        "initial_quantity": f"Quantity cannot be below {minimum} reserved, damaged or rack-allocated units."
+                    }
+                )
             previous = int(stock.current_stock)
             difference = quantity - previous
             if difference:
                 variant = None
                 if stock.variant_id is not None:
-                    variant = ProductVariant.objects.using(alias).filter(
-                        pk=stock.variant_id, product_id=product.pk,
-                    ).first()
+                    variant = (
+                        ProductVariant.objects.using(alias)
+                        .filter(
+                            pk=stock.variant_id,
+                            product_id=product.pk,
+                        )
+                        .first()
+                    )
                     if variant is None:
                         raise ValidationError({"stock_id": "Stock variant is missing."})
                 unit_cost = None
                 if difference > 0:
                     purchase_price = getattr(variant, "purchase_price", None)
                     if purchase_price is None and not product.has_variants:
-                        base = ProductVariant.objects.using(alias).filter(
-                            product_id=product.pk, is_base=True,
-                        ).first()
+                        base = (
+                            ProductVariant.objects.using(alias)
+                            .filter(
+                                product_id=product.pk,
+                                is_base=True,
+                            )
+                            .first()
+                        )
                         purchase_price = getattr(base, "purchase_price", None)
                     if purchase_price is not None and Decimal(str(purchase_price)) > 0:
                         unit_cost = Decimal(str(purchase_price))
                     elif Decimal(str(stock.average_unit_cost_excluding_vat or 0)) <= 0:
-                        raise ValidationError({
-                            "initial_quantity": "Set a positive variant purchase price before increasing opening quantity."
-                        })
+                        raise ValidationError(
+                            {
+                                "initial_quantity": "Set a positive variant purchase price before increasing opening quantity."
+                            }
+                        )
                 adjust_stock(
-                    product=product, branch=branch, variant=variant,
-                    quantity=difference, movement_type="ADJUSTMENT",
-                    warehouse=stock.warehouse, performed_by=request.user,
+                    product=product,
+                    branch=branch,
+                    variant=variant,
+                    quantity=difference,
+                    movement_type="ADJUSTMENT",
+                    warehouse=stock.warehouse,
+                    performed_by=request.user,
                     reference_type="OPENING_QTY_CORRECTION",
                     reference_id=product.pk,
                     remarks="Initial quantity corrected from product edit before purchases or further stock activity.",
@@ -1089,7 +1292,8 @@ class ProductViewSet(ModelViewSet):
                 )
             # Never mutate rack allocations or inventory in other warehouses.
             result = {
-                "stock_id": stock.pk, "previous_quantity": previous,
+                "stock_id": stock.pk,
+                "previous_quantity": previous,
                 "initial_quantity": quantity,
                 "changed": bool(difference),
             }
@@ -1118,8 +1322,10 @@ class ProductViewSet(ModelViewSet):
     )
     def import_products(self, request):
         from apps.common.branch_access import (
-            can_switch_branches, get_user_branch_id,
+            can_switch_branches,
+            get_user_branch_id,
         )
+
         uploaded_file = request.FILES.get("file")
         branch_id = request.data.get("branch") or request.query_params.get("branch")
 
@@ -1128,18 +1334,31 @@ class ProductViewSet(ModelViewSet):
         try:
             selected_id = int(branch_id)
         except (TypeError, ValueError):
-            raise ValidationError({"branch": "Select a physical VAT or NON-VAT branch."})
-        branch = Branch.objects.using("default").filter(
-            pk=selected_id, is_active=True, tax_mode__in=("VAT", "NON_VAT"),
-        ).first()
+            raise ValidationError(
+                {"branch": "Select a physical VAT or NON-VAT branch."}
+            )
+        branch = (
+            Branch.objects.using("default")
+            .filter(
+                pk=selected_id,
+                is_active=True,
+                tax_mode__in=("VAT", "NON_VAT"),
+            )
+            .first()
+        )
         if branch is None:
-            raise ValidationError({"branch": "Select an active physical VAT or NON-VAT branch."})
+            raise ValidationError(
+                {"branch": "Select an active physical VAT or NON-VAT branch."}
+            )
 
         if not can_switch_branches(request.user):
             assigned = get_user_branch_id(request.user)
             if str(assigned or "") != str(branch.pk):
                 from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied("You can import products only into your assigned branch.")
+
+                raise PermissionDenied(
+                    "You can import products only into your assigned branch."
+                )
 
         # The imported records and their reference data live in this tenant.
         products = import_products_from_workbook(
@@ -1187,7 +1406,8 @@ class StockViewSet(ReadOnlyModelViewSet):
                 "variant",
                 "branch",
             )
-            .prefetch_related("product__variants").filter(product__is_active=True, product__is_deleted=False)
+            .prefetch_related("product__variants")
+            .filter(product__is_active=True, product__is_deleted=False)
             .filter(Q(product__has_variants=False) | Q(variant__isnull=False))
         )
 
@@ -1480,15 +1700,35 @@ class StockViewSet(ReadOnlyModelViewSet):
                 "message": ("Stock adjustment options loaded."),
                 "data": {
                     "stock_id": (stock.id if stock else None),
-                    "unallocated_quantity": max(0, current_stock - (
-                        sum(item.quantity for item in RackStockAllocation.objects.using(tenant).filter(stock_id=stock.pk))
-                        if stock else 0
-                    )),
-                    "racks": ([
-                        {"id": entry.rack_id, "rack_code": entry.rack.rack_code, "quantity": entry.quantity}
-                        for entry in RackStockAllocation.objects.using(tenant)
-                        .filter(stock_id=stock.id).select_related('rack').order_by('rack__rack_code')
-                    ] if stock else []),
+                    "unallocated_quantity": max(
+                        0,
+                        current_stock
+                        - (
+                            sum(
+                                item.quantity
+                                for item in RackStockAllocation.objects.using(
+                                    tenant
+                                ).filter(stock_id=stock.pk)
+                            )
+                            if stock
+                            else 0
+                        ),
+                    ),
+                    "racks": (
+                        [
+                            {
+                                "id": entry.rack_id,
+                                "rack_code": entry.rack.rack_code,
+                                "quantity": entry.quantity,
+                            }
+                            for entry in RackStockAllocation.objects.using(tenant)
+                            .filter(stock_id=stock.id)
+                            .select_related("rack")
+                            .order_by("rack__rack_code")
+                        ]
+                        if stock
+                        else []
+                    ),
                     "product": product.id,
                     "product_name": product.product_name,
                     "sku": product.sku,
@@ -1711,8 +1951,12 @@ class StockAdjustmentViewSet(ModelViewSet):
         )
 
     def perform_destroy(self, instance):
-        if getattr(instance, 'rack_id', None):
-            raise ValidationError({'rack_id': 'Rack-aware stock adjustments cannot be deleted without posting a reversing movement. Create a corrective adjustment.'})
+        if getattr(instance, "rack_id", None):
+            raise ValidationError(
+                {
+                    "rack_id": "Rack-aware stock adjustments cannot be deleted without posting a reversing movement. Create a corrective adjustment."
+                }
+            )
         return super().perform_destroy(instance)
 
     @routed_atomic
@@ -1722,8 +1966,12 @@ class StockAdjustmentViewSet(ModelViewSet):
         the edited adjustment inside one database transaction.
         """
         user = self.request.user
-        if getattr(serializer.instance, 'rack_id', None):
-            raise ValidationError({'rack_id': 'Rack-aware adjustments cannot be edited. Record a corrective adjustment for the same rack.'})
+        if getattr(serializer.instance, "rack_id", None):
+            raise ValidationError(
+                {
+                    "rack_id": "Rack-aware adjustments cannot be edited. Record a corrective adjustment for the same rack."
+                }
+            )
 
         # Lock only the StockAdjustment row.
         #
@@ -1930,7 +2178,8 @@ def low_stock_products(request):
             .select_related(
                 "product", "variant", "branch", "product__brand", "product__category"
             )
-            .filter(branch_id=physical_branch.id).filter(product__is_active=True, product__is_deleted=False)
+            .filter(branch_id=physical_branch.id)
+            .filter(product__is_active=True, product__is_deleted=False)
             .filter(Q(product__has_variants=False) | Q(variant__isnull=False))
         )
         for item in stock_items:
@@ -1947,5 +2196,6 @@ def low_stock_products(request):
 # Keep create/list on the same physical tenant database. Other adjustment
 # actions are deliberately left on existing code until their write paths are audited.
 from .tenant_adjustments import create_tenant_adjustment, list_tenant_adjustments
+
 StockAdjustmentViewSet.create = create_tenant_adjustment
 StockAdjustmentViewSet.list = list_tenant_adjustments
