@@ -87,6 +87,15 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         Permanent deletion from Recovery Centre is an explicit destructive
         action, so those employee-owned rows are removed first.
         """
+        from apps.hrms.models import Employee, PayrollEntry
+        from apps.hrms.payroll_visibility import refresh_runs_after_permanent_delete
+        if employee._state.db != "default":
+            raise ValidationError({"detail": "Employee recovery requires the central HRMS database."})
+        employee = Employee.objects.using("default").select_for_update().get(pk=employee.pk)
+        run_ids = list(PayrollEntry.objects.using("default").filter(
+            employee_id=employee.pk,
+        ).exclude(payroll_run_id=None).values_list("payroll_run_id", flat=True).distinct())
+
         # Delete direct loan repayments before their protected parent loans.
         for related_name in [
             "loan_repayments",
@@ -124,6 +133,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             linked_user.save(update_fields=["is_active"])
 
         employee.delete()
+        refresh_runs_after_permanent_delete(run_ids)
 
     def _restore_record(self, record, user):
         if record.status != RecoveryRecord.STATUS_DELETED:
@@ -146,6 +156,13 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 update_fields.append("updated_at")
             instance.save(update_fields=update_fields)
         elif record.module == "hrms" and record.model_name == "employee":
+            from apps.hrms.models import Employee
+            if instance._state.db != "default":
+                raise ValidationError({"detail": "Employee recovery requires the central HRMS database."})
+            instance = Employee.objects.using("default").select_for_update().get(pk=instance.pk)
+            record.refresh_from_db(using="default")
+            if record.status != RecoveryRecord.STATUS_DELETED:
+                raise ValidationError({"detail": "Only deleted records can be restored."})
             # Employee was never modified when moved to Recovery Centre, so
             # preserve its original is_active/employment_status values.
             linked_user = getattr(instance, "user", None)
@@ -160,6 +177,8 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if record.module == "hrms" and record.model_name == "employee":
             from apps.audit_logs.record_history import schedule_event
             schedule_event(instance, instance._state.db or "default", "RESTORED", commit_using=record._state.db or "default")
+            from apps.hrms.payroll_visibility import record_payroll_visibility
+            record_payroll_visibility(instance, "RESTORED")
 
         record.status = RecoveryRecord.STATUS_RESTORED
         record.restored_at = timezone.now()
@@ -189,6 +208,13 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if instance is not None:
             try:
                 if record.module == "hrms" and record.model_name == "employee":
+                    from apps.hrms.models import Employee
+                    if instance._state.db != "default":
+                        raise ValidationError({"detail": "Employee recovery requires the central HRMS database."})
+                    instance = Employee.objects.using("default").select_for_update().filter(pk=instance.pk).first()
+                    record.refresh_from_db(using="default")
+                    if record.status != RecoveryRecord.STATUS_DELETED or instance is None:
+                        raise ValidationError({"detail": "This employee recovery record has changed. Refresh Recovery Centre before trying again."})
                     self._hard_delete_employee(instance)
                 else:
                     instance.delete()

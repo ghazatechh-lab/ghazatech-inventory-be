@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .models import *
+from .payroll_visibility import deleted_employee_ids, lock_visible_employees
 
 import calendar
 import re
@@ -977,6 +978,9 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = self.instance
+        employee = attrs.get("employee", getattr(instance, "employee", None))
+        if employee is not None and employee.pk in deleted_employee_ids():
+            raise serializers.ValidationError({"employee": "Restore this employee from Recovery Centre before changing payroll."})
 
         basic_salary = Decimal(
             str(
@@ -1045,11 +1049,18 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
         return attrs
 
     @transaction.atomic
+    def create(self, validated_data):
+        employee = validated_data.get("employee")
+        lock_visible_employees([getattr(employee, "pk", None)])
+        return super().create(validated_data)
+
+    @transaction.atomic
     def update(
         self,
         instance,
         validated_data,
     ):
+        lock_visible_employees([instance.employee_id, getattr(validated_data.get("employee"), "pk", None)])
         validated_data.pop(
             "payroll_run",
             None,
@@ -1180,10 +1191,33 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
 
 
 class PayrollRunSerializer(serializers.ModelSerializer):
-    entries = PayrollEntrySerializer(
-        many=True,
-        read_only=True,
-    )
+    entries = serializers.SerializerMethodField()
+
+    def _visible_entries(self, instance):
+        # This cache lives only in the current serializer/request.
+        deleted = self.context.get("_deleted_payroll_employee_ids")
+        if deleted is None:
+            deleted = deleted_employee_ids()
+            self.context["_deleted_payroll_employee_ids"] = deleted
+        all_entries = list(instance.entries.all())
+        visible = [entry for entry in all_entries if entry.employee_id not in deleted]
+        return all_entries, visible
+
+    def get_entries(self, instance):
+        _, visible = self._visible_entries(instance)
+        return PayrollEntrySerializer(visible, many=True, context=self.context).data
+
+    def to_representation(self, instance):
+        # Preserve stored historical totals; present totals for visible entries.
+        # Batch status and paid_by remain the original batch metadata.
+        data = super().to_representation(instance)
+        all_entries, visible = self._visible_entries(instance)
+        if len(visible) != len(all_entries):
+            for target, field in (("total_gross", "gross_salary"), ("total_deductions", "deductions"), ("total_advance_deduction", "advance_deduction"), ("total_net", "net_salary")):
+                amount = sum((getattr(entry, field) or Decimal("0.00") for entry in visible), Decimal("0.00"))
+                data[target] = str(amount.quantize(Decimal("0.01")))
+        return data
+
     branch_name = serializers.CharField(
         source="branch.branch_name",
         read_only=True,

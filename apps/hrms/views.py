@@ -5,7 +5,6 @@ from decimal import Decimal
 from io import BytesIO
 
 from django.db import transaction
-from django.contrib.contenttypes.models import ContentType
 from django.db.models import Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -15,9 +14,12 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from apps.audit_logs.viewsets import AuditedModelViewSet as ModelViewSet
-from apps.recovery.models import RecoveryRecord
 from apps.recovery.services import create_recovery_record
 
+from .payroll_visibility import (
+    deleted_employee_ids, visible_employees, visible_payroll, visible_payroll_runs,
+    lock_visible_employees, record_payroll_visibility,
+)
 from .models import *
 from .serializers import *
 from apps.branch_data.combined_views import DefaultCombinedBranchRequestMixin
@@ -95,29 +97,7 @@ class EmployeeViewSet(BaseViewSet):
         """
         queryset = super().get_queryset()
 
-        employee_content_type = ContentType.objects.get_for_model(
-            Employee,
-            for_concrete_model=False,
-        )
-        deleted_object_ids = RecoveryRecord.objects.filter(
-            content_type=employee_content_type,
-            status=RecoveryRecord.STATUS_DELETED,
-        ).values_list("object_id", flat=True)
-
-        # RecoveryRecord.object_id is a CharField while Employee.pk is an
-        # integer. Convert the values before using them in the Employee query;
-        # otherwise PostgreSQL may fail with an integer/varchar comparison.
-        deleted_employee_ids = []
-        for object_id in deleted_object_ids:
-            try:
-                deleted_employee_ids.append(int(object_id))
-            except (TypeError, ValueError):
-                continue
-
-        if deleted_employee_ids:
-            queryset = queryset.exclude(pk__in=deleted_employee_ids)
-
-        return queryset
+        return visible_employees(queryset)
 
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
@@ -129,6 +109,11 @@ class EmployeeViewSet(BaseViewSet):
         return exactly as they were before deletion.
         """
         employee = self.get_object()
+        if employee._state.db != "default":
+            raise serializers.ValidationError({"employee": "Employee must belong to the central HRMS database."})
+        employee = Employee.objects.using("default").select_for_update().get(pk=employee.pk)
+        if employee.pk in deleted_employee_ids():
+            raise serializers.ValidationError({"employee": "Employee is already in Recovery Centre."})
 
         reason = ""
         try:
@@ -145,6 +130,8 @@ class EmployeeViewSet(BaseViewSet):
             request=request,
         )
 
+        record_payroll_visibility(employee, "DELETED")
+
         # Disable only the linked application login while the employee is in
         # Recovery Centre. Do not alter the Employee active/status fields.
         linked_user = getattr(employee, "user", None)
@@ -155,7 +142,7 @@ class EmployeeViewSet(BaseViewSet):
         return Response(
             {
                 "success": True,
-                "message": "Employee moved to Recovery Centre.",
+                "message": "Employee and associated payroll moved to Recovery Centre.",
                 "data": None,
             },
             status=status.HTTP_200_OK,
@@ -750,6 +737,18 @@ class PayrollRunViewSet(BaseViewSet):
         "entries__employee__employee_code",
     ]
 
+    def get_queryset(self):
+        return visible_payroll_runs(super().get_queryset())
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        # A run may contain hidden entries of deleted employees. Do not allow
+        # an ordinary run deletion to hard-delete them by CASCADE.
+        if instance.entries.filter(employee_id__in=deleted_employee_ids()).exists():
+            raise serializers.ValidationError({"detail": "This payroll run contains deleted employees. Manage those employees in Recovery Centre first."})
+        lock_visible_employees(instance.entries.values_list("employee_id", flat=True))
+        return super().perform_destroy(instance)
+
     @staticmethod
     def _period_dates(period):
         year, month = [int(part) for part in str(period).split("-")]
@@ -989,7 +988,7 @@ class PayrollRunViewSet(BaseViewSet):
             )
 
         employees = (
-            Employee.objects.filter(
+            visible_employees(Employee.objects.all()).filter(
                 is_active=True,
                 employment_status__in=[
                     "ACTIVE",
@@ -1327,7 +1326,7 @@ class PayrollRunViewSet(BaseViewSet):
             )
 
         employees = (
-            Employee.objects.filter(
+            visible_employees(Employee.objects.all()).filter(
                 id__in=employee_ids,
                 is_active=True,
                 joining_date__lte=month_end,
@@ -1367,6 +1366,8 @@ class PayrollRunViewSet(BaseViewSet):
                 {"employee_ids": ("No eligible employees were found.")},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        lock_visible_employees(selected_employee_ids)
 
         run_status_map = {
             "PENDING": "DRAFT",
@@ -1698,7 +1699,7 @@ class PayrollRunViewSet(BaseViewSet):
         self,
         request,
     ):
-        queryset = PayrollEntry.objects.all()
+        queryset = scope_queryset(request, visible_payroll(PayrollEntry.objects.all()), "branch_id")
 
         period = request.query_params.get("period")
 
@@ -1723,7 +1724,7 @@ class PayrollRunViewSet(BaseViewSet):
             net=Sum("net_salary"),
         )
 
-        advance_qs = SalaryAdvance.objects.all()
+        advance_qs = scope_queryset(request, visible_payroll(SalaryAdvance.objects.all()), "branch_id")
 
         if period:
             advance_qs = advance_qs.filter(period=period)
@@ -1767,10 +1768,10 @@ class PayrollRunViewSet(BaseViewSet):
         self,
         request,
     ):
-        queryset = PayrollEntry.objects.select_related(
+        queryset = scope_queryset(request, visible_payroll(PayrollEntry.objects.select_related(
             "employee",
             "branch",
-        ).order_by(
+        )), "branch_id").order_by(
             "period",
             "employee__employee_code",
         )
@@ -2012,7 +2013,7 @@ class PayrollEntryViewSet(BaseViewSet):
     ]
 
     def get_queryset(self):
-        queryset = super().get_queryset()
+        queryset = visible_payroll(super().get_queryset())
 
         branch = self.request.query_params.get("branch")
 
@@ -2041,6 +2042,7 @@ class PayrollEntryViewSet(BaseViewSet):
 
         entry_id = self.get_object().pk  # Enforce branch scope, including Consolidated.
         entry = PayrollEntry.objects.select_for_update().get(pk=entry_id)
+        lock_visible_employees([entry.employee_id])
         amount = lambda value: Decimal(str(value or 0)).quantize(MONEY)
 
         # No allocation ledger exists for *partial* advance recoveries. Even
@@ -2403,7 +2405,7 @@ class PayrollEntryViewSet(BaseViewSet):
         request,
     ):
         paid_by_values = (
-            PayrollEntry.objects.exclude(paid_by__isnull=True)
+            visible_payroll(PayrollEntry.objects.all()).exclude(paid_by__isnull=True)
             .exclude(paid_by="")
             .values_list(
                 "paid_by",
@@ -2465,6 +2467,7 @@ class PayrollEntryViewSet(BaseViewSet):
         entry_id = self.get_object().pk
 
         entry = PayrollEntry.objects.select_for_update().get(pk=entry_id)
+        lock_visible_employees([entry.employee_id])
 
         requested_status = str(request.data.get("status") or "").strip().upper()
 
@@ -2648,6 +2651,7 @@ class PayrollEntryViewSet(BaseViewSet):
         entry_id = self.get_object().pk
 
         entry = PayrollEntry.objects.select_for_update().get(pk=entry_id)
+        lock_visible_employees([entry.employee_id])
 
         current_status = str(entry.status or "").upper()
 
@@ -2905,7 +2909,7 @@ class HRMSReportViewSet(BaseViewSet):
     def summary(self, request):
         today = timezone.localdate()
         employees = scope_queryset(
-            request, Employee.objects.filter(is_active=True), "branch_id"
+            request, visible_employees(Employee.objects.filter(is_active=True)), "branch_id"
         )
         attendance = scope_queryset(
             request,
@@ -2917,7 +2921,7 @@ class HRMSReportViewSet(BaseViewSet):
         )
         payroll = scope_queryset(
             request,
-            PayrollEntry.objects.filter(period=today.strftime("%Y-%m")),
+            visible_payroll(PayrollEntry.objects.filter(period=today.strftime("%Y-%m"))),
             "branch_id",
         )
 
@@ -3024,7 +3028,7 @@ class HRMSReportViewSet(BaseViewSet):
         if report_type == "PAYROLL":
             queryset = scope_queryset(
                 request,
-                PayrollEntry.objects.select_related("employee", "branch"),
+                visible_payroll(PayrollEntry.objects.select_related("employee", "branch")),
                 "branch_id",
             )
             if start_date:
