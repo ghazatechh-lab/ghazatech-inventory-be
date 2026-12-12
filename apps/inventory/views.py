@@ -848,6 +848,9 @@ class ProductViewSet(ModelViewSet):
                     qs = qs.filter(category_id=category)
 
                 qs = self._filter_catalogue_names(qs, request.query_params)
+                active = request.query_params.get("is_active")
+                if active in ("true", "false"):
+                    qs = qs.filter(is_active=(active == "true"))
                 for product in qs.order_by("pk"):
                     record = ConsolidatedProductReadSerializer(
                         product,

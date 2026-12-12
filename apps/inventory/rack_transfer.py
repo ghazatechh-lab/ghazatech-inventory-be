@@ -240,10 +240,10 @@ def execute_transfer(request):
 
 
 def rack_transfer_request(request):
-    if not has_transfer_permission(request.user, 'inventory.transfers.view'):
+    if not has_transfer_permission(request.user, 'inventory.rack_transfers.view'):
         raise PermissionDenied('Rack Transfer view permission is required.')
     if request.method == 'POST':
-        if not has_transfer_permission(request.user, 'inventory.transfers.create'):
-            raise PermissionDenied('Transfer creation permission is required.')
+        if not has_transfer_permission(request.user, 'inventory.rack_transfers.create'):
+            raise PermissionDenied('Rack Transfer creation permission is required.')
         return execute_transfer(request)
     return get_transfer_options(request)

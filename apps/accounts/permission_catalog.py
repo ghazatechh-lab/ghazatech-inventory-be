@@ -95,6 +95,11 @@ PERMISSION_GROUPS = [
                 ],
             },
             {
+                "resource": "rack_transfers",
+                "label": "Rack Transfer",
+                "actions": ["view", "create"],
+            },
+            {
                 "resource": "low_stock",
                 "label": "Low Stock",
                 "actions": ["view", "export"],
