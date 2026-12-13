@@ -77,7 +77,12 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if model_class is None:
             return None
         alias = source_database_for_record(record)
-        return model_class._default_manager.using(alias).filter(pk=record.object_id).first()
+        queryset = model_class._default_manager.using(alias).filter(pk=record.object_id)
+        if alias.startswith("tenant_") and any(
+            field.name == "branch" for field in model_class._meta.concrete_fields
+        ):
+            queryset = queryset.filter(branch_id=record.branch_id)
+        return queryset.first()
 
     def _hard_delete_employee(self, employee):
         """
@@ -130,7 +135,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         linked_user = getattr(employee, "user", None)
         if linked_user is not None and linked_user.is_active:
             linked_user.is_active = False
-            linked_user.save(update_fields=["is_active"])
+            linked_user.save(using="default", update_fields=["is_active"])
 
         employee.delete()
         refresh_runs_after_permanent_delete(run_ids)
@@ -154,7 +159,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 update_fields.append("deleted_by")
             if hasattr(instance, "updated_at"):
                 update_fields.append("updated_at")
-            instance.save(update_fields=update_fields)
+            instance.save(using=instance._state.db, update_fields=update_fields)
         elif record.module == "hrms" and record.model_name == "employee":
             from apps.hrms.models import Employee
             if instance._state.db != "default":
@@ -168,7 +173,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             linked_user = getattr(instance, "user", None)
             if linked_user and not linked_user.is_active:
                 linked_user.is_active = True
-                linked_user.save(update_fields=["is_active"])
+                linked_user.save(using="default", update_fields=["is_active"])
         else:
             raise ValidationError(
                 {"detail": "This record type does not support recovery."}
@@ -184,6 +189,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         record.restored_at = timezone.now()
         record.restored_by = user
         record.save(
+            using="default",
             update_fields=["status", "restored_at", "restored_by", "updated_at"]
         )
 
@@ -217,7 +223,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                         raise ValidationError({"detail": "This employee recovery record has changed. Refresh Recovery Centre before trying again."})
                     self._hard_delete_employee(instance)
                 else:
-                    instance.delete()
+                    instance.delete(using=instance._state.db)
             except ProtectedError as exc:
                 raise ValidationError(
                     {
@@ -232,6 +238,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         record.permanently_deleted_at = timezone.now()
         record.permanently_deleted_by = user
         record.save(
+            using="default",
             update_fields=[
                 "status",
                 "permanently_deleted_at",

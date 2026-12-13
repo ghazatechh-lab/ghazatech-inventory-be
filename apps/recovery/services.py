@@ -77,10 +77,17 @@ def create_recovery_record(instance, user=None, reason="", request=None):
         snapshot["__recovery_branch_code"] = branch.branch_code
     retention_days = retention_days_for(instance)
 
+    identity = {}
+    if source_db.startswith("tenant_"):
+        # Primary keys overlap across physical tenant schemas.
+        identity["snapshot____recovery_source_db"] = source_db
+        identity["branch"] = branch
+
     record, _ = RecoveryRecord.objects.update_or_create(
         content_type=content_type,
         object_id=str(instance.pk),
         status=RecoveryRecord.STATUS_DELETED,
+        **identity,
         defaults={
             "module": instance._meta.app_label,
             "model_name": instance._meta.model_name,

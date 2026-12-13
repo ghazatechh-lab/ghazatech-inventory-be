@@ -228,7 +228,11 @@ def execute_transfer(request):
                   'source_rack_id': source_id, 'destination_rack_id': destination.pk,
                   'quantity': quantity, 'source_quantity': source_after,
                   'destination_quantity': destination_after,
-                  'physical_quantity': int(stock.current_stock)}
+                  'physical_quantity': int(stock.current_stock),
+                  'product_name': product.product_name, 'sku': product.sku,
+                  'warehouse': stock.warehouse, 'source_label': source_label,
+                  'destination_label': destination.rack_code,
+                  'actor_name': request.user.full_name or request.user.get_full_name() or request.user.username}
         before = {**result, 'source_quantity': source_before, 'destination_quantity': destination_before}
         actor_id = request.user.pk
         description = f'Rack transfer: {quantity} unit(s) of {product.sku} from {source_label} to {destination.rack_code}.'
@@ -239,6 +243,55 @@ def execute_transfer(request):
 
 
 
+def get_transfer_history(request):
+    """Read only committed rack transfer audit events for permitted branches."""
+    from apps.audit_logs.models import AuditLog
+    from django.db.models import Sum
+    from django.db.models.fields.json import KeyTextTransform
+    from django.db.models.functions import Cast
+    from django.db.models import IntegerField
+    params = request.query_params
+    branches = permitted_branches(request.user)
+    if params.get('history_branch'):
+        branch_id = whole_number(params['history_branch'], 'history_branch')
+        if not branches.filter(pk=branch_id).exists():
+            raise PermissionDenied('Select an accessible physical branch.')
+        branches = branches.filter(pk=branch_id)
+    qs = AuditLog.objects.using('default').filter(
+        module='inventory', action='RACK_TRANSFER', object_type='rack_transfer',
+        branch_id__in=list(branches.values_list('pk', flat=True)),
+    )
+    search = str(params.get('search') or '').strip()[:200]
+    if search:
+        qs = qs.filter(Q(description__icontains=search) | Q(branch__branch_code__icontains=search) |
+                       Q(after_values__product_name__icontains=search) | Q(after_values__sku__icontains=search) |
+                       Q(user__username__icontains=search))
+    page = whole_number(params.get('page', 1), 'page')
+    size = min(100, whole_number(params.get('page_size', 12), 'page_size'))
+    count = qs.count()
+    total_quantity = qs.aggregate(total=Sum(Cast(KeyTextTransform('quantity', 'after_values'), IntegerField())))['total'] or 0
+    rows = []
+    for log in qs.select_related('user', 'branch').order_by('-created_at', '-pk')[(page-1)*size:page*size]:
+        data = log.after_values or {}
+        before = log.before_values or {}
+        rows.append({
+            'id': log.pk, 'reference': f'RT-{log.pk}', 'created_at': log.created_at,
+            'branch_code': log.branch.branch_code if log.branch else '',
+            'actor': data.get('actor_name') or (log.user.full_name or log.user.get_full_name() or log.user.username if log.user else 'Unknown'),
+            'product_name': data.get('product_name'), 'sku': data.get('sku'),
+            'product_id': data.get('product_id'), 'warehouse': data.get('warehouse'),
+            'source': data.get('source_label') or ('Unallocated stock' if data.get('source_rack_id') is None else f"Rack #{data['source_rack_id']}"),
+            'destination': data.get('destination_label') or f"Rack #{data.get('destination_rack_id')}",
+            'quantity': data.get('quantity'), 'description': log.description,
+            'source_before': before.get('source_quantity'), 'source_after': data.get('source_quantity'),
+            'destination_before': before.get('destination_quantity'), 'destination_after': data.get('destination_quantity'),
+            'physical_quantity': data.get('physical_quantity'),
+        })
+    return {'count': count, 'total_quantity': total_quantity,
+            'branch_count': qs.values('branch_id').distinct().order_by().count(),
+            'results': rows, 'has_next': page*size < count}
+
+
 def rack_transfer_request(request):
     if not has_transfer_permission(request.user, 'inventory.rack_transfers.view'):
         raise PermissionDenied('Rack Transfer view permission is required.')
@@ -246,4 +299,6 @@ def rack_transfer_request(request):
         if not has_transfer_permission(request.user, 'inventory.rack_transfers.create'):
             raise PermissionDenied('Rack Transfer creation permission is required.')
         return execute_transfer(request)
+    if request.query_params.get('history') == '1':
+        return get_transfer_history(request)
     return get_transfer_options(request)
