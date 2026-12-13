@@ -253,6 +253,26 @@ class RackViewSet(ModelViewSet):
     search_fields = ["rack_code", "rack_name"]
     filterset_fields = ["is_active"]
 
+    @action(detail=False, methods=["get"], url_path="product-options",
+            permission_classes=[IsAuthenticated])
+    def product_options(self, request):
+        """Minimal active rack choices for product creation; never grant rack CRUD."""
+        from rest_framework.exceptions import PermissionDenied
+        from apps.common.branch_access import (
+            can_switch_branches, get_user_branch_id,
+        )
+        from apps.common.permission_helpers import has_erp_permission
+
+        if not has_erp_permission(request.user, "inventory.products.create"):
+            raise PermissionDenied("Product creation permission is required.")
+        branch, alias = _inventory_request_scope(request, require_physical=True)
+        if not can_switch_branches(request.user) and str(branch.pk) != str(get_user_branch_id(request.user)):
+            raise PermissionDenied("You can only select racks in your assigned branch.")
+        racks = Rack.objects.using(alias).filter(
+            branch_id=branch.pk, is_active=True,
+        ).order_by("rack_code", "pk").values("id", "branch_id", "rack_code", "rack_name")
+        return Response(list(racks))
+
     def list(self, request, *args, **kwargs):
         branch, alias = _inventory_request_scope(request)
         if branch is not None and alias is None:
@@ -813,12 +833,44 @@ class ProductViewSet(ModelViewSet):
 
         return queryset
 
+    @classmethod
+    def _product_search_queries(cls, search):
+        """Keep the complete phrase intact; never split it into separate words."""
+        fields = ("product_name", "sku", "barcode", "compatible_models")
+        contains = Q()
+        for field in fields:
+            contains |= Q(**{f"{field}__icontains": search})
+        exact = Q()
+        for field in ("product_name", "sku", "barcode"):
+            exact |= Q(**{f"{field}__iexact": search})
+        return contains, exact
+
+    def filter_queryset(self, queryset):
+        # Retain all configured filters except DRF's word-splitting search.
+        from rest_framework.filters import SearchFilter
+
+        if self.action not in {"list", "export_products"}:
+            return super().filter_queryset(queryset)
+        for backend in self.filter_backends:
+            if not issubclass(backend, SearchFilter):
+                queryset = backend().filter_queryset(self.request, queryset, self)
+        search = (self.request.query_params.get("search") or "").strip()
+        if not search:
+            return queryset
+        contains, exact = self._product_search_queries(search)
+        if len(search.split()) > 1:
+            exact_rows = queryset.filter(exact)
+            if exact_rows.exists():
+                return exact_rows
+        return queryset.filter(contains)
+
     def list(self, request, *args, **kwargs):
         branch, alias = _inventory_request_scope(request)
         if branch is not None and alias is None:
             from apps.branch_data.schema_routing import register_branch_connection
 
             rows = []
+            scoped_querysets = []
             search = (request.query_params.get("search") or "").strip()
             brand = request.query_params.get("brand")
             category = request.query_params.get("category")
@@ -834,13 +886,6 @@ class ProductViewSet(ModelViewSet):
                     .select_related("brand", "category", "rack", "supplier", "branch")
                     .prefetch_related("variants__racks", "stocks")
                 )
-                if search:
-                    qs = qs.filter(
-                        Q(product_name__icontains=search)
-                        | Q(sku__icontains=search)
-                        | Q(barcode__icontains=search)
-                        | Q(compatible_models__icontains=search)
-                    )
                 if brand:
                     qs = qs.filter(brand_id=brand)
 
@@ -851,6 +896,20 @@ class ProductViewSet(ModelViewSet):
                 active = request.query_params.get("is_active")
                 if active in ("true", "false"):
                     qs = qs.filter(is_active=(active == "true"))
+                scoped_querysets.append((physical, qs))
+
+            if search:
+                contains, exact = self._product_search_queries(search)
+                # Decide across all eligible branches before pagination, not per branch.
+                exact_only = len(search.split()) > 1 and any(
+                    qs.filter(exact).exists() for _, qs in scoped_querysets
+                )
+                scoped_querysets = [
+                    (physical, qs.filter(exact if exact_only else contains))
+                    for physical, qs in scoped_querysets
+                ]
+
+            for physical, qs in scoped_querysets:
                 for product in qs.order_by("pk"):
                     record = ConsolidatedProductReadSerializer(
                         product,

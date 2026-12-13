@@ -323,6 +323,7 @@ class BranchViewSet(ModelViewSet):
                 "data": [
                     {
                         "id": branch.id,
+                        "tax_mode": branch.tax_mode,
                         "branch_code": (branch.branch_code),
                         "branch_name": (branch.branch_name),
                     }

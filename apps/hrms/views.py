@@ -1,7 +1,7 @@
 from apps.audit_logs.bulk_history import audited_bulk_update
 import csv
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 
 from django.db import transaction
@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from apps.audit_logs.viewsets import AuditedModelViewSet as ModelViewSet
 from apps.recovery.services import create_recovery_record
 
+from .payroll_calculation import SALARY_CALCULATION_DAYS, employment_payable_limit, prorated_salary
 from .payroll_visibility import (
     deleted_employee_ids, visible_employees, visible_payroll, visible_payroll_runs,
     lock_visible_employees, record_payroll_visibility,
@@ -1022,14 +1023,14 @@ class PayrollRunViewSet(BaseViewSet):
         response = []
 
         for employee in employees:
-            total_period_days = Decimal(str((month_end - month_start).days + 1))
+            total_period_days = SALARY_CALCULATION_DAYS
 
             employment_start = max(
                 month_start,
                 employee.joining_date or month_start,
             )
 
-            employment_days = Decimal(str((month_end - employment_start).days + 1))
+            employment_days = employment_payable_limit(month_start, month_end, employment_start)
 
             unpaid_leave_days = self._approved_unpaid_leave_days(
                 employee,
@@ -1075,14 +1076,7 @@ class PayrollRunViewSet(BaseViewSet):
                 )
             )
 
-            estimated_gross = (
-                gross_salary * suggested_payable_days / total_period_days
-                if total_period_days
-                else Decimal("0")
-            ).quantize(
-                MONEY,
-                rounding=ROUND_HALF_UP,
-            )
+            estimated_gross = prorated_salary(gross_salary, suggested_payable_days, total_period_days)
 
             estimated_advance_deduction = min(
                 pending_advance + legacy_advance,
@@ -1410,14 +1404,14 @@ class PayrollRunViewSet(BaseViewSet):
             ).exists():
                 continue
 
-            total_period_days = Decimal(str((month_end - month_start).days + 1))
+            total_period_days = SALARY_CALCULATION_DAYS
 
             employment_start = max(
                 month_start,
                 employee.joining_date or month_start,
             )
 
-            employment_days = Decimal(str((month_end - employment_start).days + 1))
+            employment_days = employment_payable_limit(month_start, month_end, employment_start)
 
             unpaid_leave_days = self._approved_unpaid_leave_days(
                 employee,
@@ -1454,7 +1448,9 @@ class PayrollRunViewSet(BaseViewSet):
             except (
                 TypeError,
                 ValueError,
+                InvalidOperation,
             ):
+                transaction.set_rollback(True)
                 return Response(
                     {
                         "payable_days": (
@@ -1464,7 +1460,10 @@ class PayrollRunViewSet(BaseViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            if payable_days < 0 or payable_days > employment_days:
+            if (not payable_days.is_finite() or payable_days < 0
+                    or payable_days > employment_days
+                    or payable_days != payable_days.quantize(MONEY)):
+                transaction.set_rollback(True)
                 return Response(
                     {
                         "payable_days": (
@@ -1492,14 +1491,7 @@ class PayrollRunViewSet(BaseViewSet):
                 )
             )
 
-            gross_salary = (
-                monthly_gross * payable_days / total_period_days
-                if total_period_days
-                else Decimal("0")
-            ).quantize(
-                MONEY,
-                rounding=ROUND_HALF_UP,
-            )
+            gross_salary = prorated_salary(monthly_gross, payable_days, total_period_days)
 
             regular_deductions = Decimal("0")
 

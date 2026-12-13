@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .models import *
+from .payroll_calculation import SALARY_CALCULATION_DAYS, prorated_salary, employment_payable_limit
 from .payroll_visibility import deleted_employee_ids, lock_visible_employees
 
 import calendar
@@ -976,6 +977,15 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
             "paid_at",
         ]
 
+    def _salary_basis(self, attrs):
+        instance = self.instance
+        # Preserve the actual basis on historical records when correcting salary.
+        basis = (instance.total_period_days if instance is not None else SALARY_CALCULATION_DAYS)
+        days = attrs.get("payable_days", instance.payable_days if instance is not None else basis)
+        if basis <= 0 or days < 0 or days > basis:
+            raise serializers.ValidationError({"payable_days": "Payable days must be within the payroll calculation basis."})
+        return basis, days
+
     def validate(self, attrs):
         instance = self.instance
         employee = attrs.get("employee", getattr(instance, "employee", None))
@@ -1039,7 +1049,24 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
                 {"deductions": ("Deductions cannot be negative.")}
             )
 
-        gross_salary = basic_salary + allowances
+        salary_type = attrs.get("salary_type", getattr(instance, "salary_type", "REGULAR"))
+        if salary_type == "REGULAR":
+            basis, days = self._salary_basis(attrs)
+            gross_salary = prorated_salary(basic_salary + allowances, days, basis)
+            if instance is None:
+                period = attrs.get("period")
+                if employee is not None and period:
+                    start, end = payroll_period_dates(period)
+                    limit = employment_payable_limit(start, end, max(start, employee.joining_date or start))
+                    if days > limit:
+                        raise serializers.ValidationError({"payable_days": "Payable days exceed employment eligibility."})
+                attrs["total_period_days"] = basis
+                attrs["payable_days"] = days
+            elif "total_period_days" in attrs and attrs["total_period_days"] != basis:
+                raise serializers.ValidationError({"total_period_days": "Existing payroll calculation basis cannot be changed."})
+            attrs["salary_calculation_method"] = "PRORATED" if days < basis else "FULL"
+        else:
+            gross_salary = basic_salary + allowances
 
         if deductions > gross_salary:
             raise serializers.ValidationError(
@@ -1052,6 +1079,14 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         employee = validated_data.get("employee")
         lock_visible_employees([getattr(employee, "pk", None)])
+        if validated_data.get("salary_type", "REGULAR") == "REGULAR":
+            gross = prorated_salary(
+                validated_data.get("basic_salary", 0) + validated_data.get("allowances", 0),
+                validated_data["payable_days"], validated_data["total_period_days"],
+            )
+            net = max(Decimal("0.00"), gross - validated_data.get("deductions", 0))
+            validated_data.update(gross_salary=gross, net_salary=net,
+                                  balance_payable=Decimal("0.00") if validated_data.get("status") == "PAID" else net)
         return super().create(validated_data)
 
     @transaction.atomic
@@ -1109,7 +1144,11 @@ class PayrollEntrySerializer(serializers.ModelSerializer):
             )
         )
 
-        gross_salary = basic_salary + allowances
+        if validated_data.get("salary_type", instance.salary_type) == "REGULAR":
+            basis, days = self._salary_basis(validated_data)
+            gross_salary = prorated_salary(basic_salary + allowances, days, basis)
+        else:
+            gross_salary = basic_salary + allowances
 
         net_salary = max(
             Decimal("0.00"),

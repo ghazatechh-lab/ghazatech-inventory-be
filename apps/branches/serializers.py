@@ -44,9 +44,7 @@ class BranchSerializer(serializers.ModelSerializer):
         if mode not in (Branch.TAX_VAT, Branch.TAX_NON_VAT):
             raise serializers.ValidationError({"tax_mode": "Select VAT or Non-VAT."})
         if self.instance and mode != self.instance.tax_mode:
-            from apps.branch_data.models import BranchDatabaseProfile
-            if BranchDatabaseProfile.objects.using("default").filter(branch_id=self.instance.pk).exists():
-                raise serializers.ValidationError({"tax_mode": "Cannot change a provisioned branch's tax type."})
+            raise serializers.ValidationError({"tax_mode": "Tax classification cannot be changed after branch creation."})
         if not self.instance and code == "CONSOLIDATED":
             raise serializers.ValidationError({"branch_code": "Reserved for the consolidated view."})
         if code:
