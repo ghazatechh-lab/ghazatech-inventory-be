@@ -57,6 +57,11 @@ PERMISSION_GROUPS = [
                 ],
             },
             {
+                "resource": "barcode_scanner",
+                "label": "Barcode Scanner",
+                "actions": ["view", "scan"],
+            },
+            {
                 "resource": "stock",
                 "label": "Stock",
                 "actions": ["view", "export"],
