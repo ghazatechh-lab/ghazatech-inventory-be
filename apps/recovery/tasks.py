@@ -16,6 +16,10 @@ def cleanup_expired_recovery_records():
         expires_at__isnull=False,
         expires_at__lte=timezone.now(),
     ).select_related("content_type"):
+        # Product removal requires tenant-aware stock and history checks.
+        # Never auto-delete a product through the legacy unscoped lookup.
+        if record.module == "inventory" and record.model_name == "product":
+            continue
         model_class = record.content_type.model_class() if record.content_type else None
         instance = (
             model_class._default_manager.filter(pk=record.object_id).first()

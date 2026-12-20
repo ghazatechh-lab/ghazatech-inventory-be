@@ -31,10 +31,12 @@ class RecoveryRecord(TimeStampedModel):
     STATUS_DELETED = "DELETED"
     STATUS_RESTORED = "RESTORED"
     STATUS_PERMANENT = "PERMANENTLY_DELETED"
+    STATUS_ARCHIVED = "PERMANENTLY_ARCHIVED"
     STATUS_CHOICES = [
         (STATUS_DELETED, "Deleted"),
         (STATUS_RESTORED, "Restored"),
         (STATUS_PERMANENT, "Permanently deleted"),
+        (STATUS_ARCHIVED, "Permanently archived"),
     ]
 
     content_type = models.ForeignKey(

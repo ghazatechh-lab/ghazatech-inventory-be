@@ -1,16 +1,17 @@
 import csv
+from collections import Counter
 
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.db.models import Q
-from django.db.models.deletion import ProtectedError
+from django.db.models.deletion import Collector, ProtectedError
 from django.http import HttpResponse
 from datetime import timedelta
 
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 
 from apps.audit_logs.models import AuditLog
@@ -19,6 +20,16 @@ from .models import RecoveryRecord, RecoverySettings
 from .serializers import RecoveryRecordSerializer, RecoverySettingsSerializer
 from .branching import source_database_for_record
 from apps.branch_data.workforce_flow import scope_queryset
+
+
+class ProtectedProductError(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_code = "protected_product"
+
+
+def protected_reference_summary(exc):
+    counts = Counter(str(obj._meta.verbose_name_plural) for obj in exc.protected_objects)
+    return ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
 
 
 class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
@@ -44,6 +55,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         "restore": "settings.recovery.restore",
         "bulk_restore": "settings.recovery.restore",
         "permanent_delete": "settings.recovery.permanent_delete",
+        "permanent_archive": "settings.recovery.permanent_delete",
         "bulk_delete": "settings.recovery.permanent_delete",
     }
 
@@ -83,6 +95,32 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         ):
             queryset = queryset.filter(branch_id=record.branch_id)
         return queryset.first()
+
+    @staticmethod
+    def _is_product(record):
+        return record.module == "inventory" and record.model_name == "product"
+
+    def _lock_record(self, record):
+        return RecoveryRecord.objects.using("default").select_for_update().get(pk=record.pk)
+
+    def _locked_product(self, record, instance):
+        if instance is None or not instance.is_deleted:
+            raise ValidationError({"detail": "The deleted product could not be verified in its source database. Refresh Recovery Centre or contact support."})
+        if instance.branch_id != record.branch_id:
+            raise ValidationError({"detail": "Product source branch does not match the recovery record."})
+        from apps.inventory.models import Product
+        product = Product.objects.using(instance._state.db).select_for_update().filter(
+            pk=instance.pk, branch_id=record.branch_id, is_deleted=True
+        ).first()
+        if product is None:
+            raise ValidationError({"detail": "The product recovery record has changed. Refresh and try again."})
+        return product
+
+    def _require_empty_stock(self, product):
+        from apps.inventory.models import ProductStock
+        stock = ProductStock.objects.using(product._state.db).filter(product_id=product.pk)
+        if stock.filter(Q(current_stock__gt=0) | Q(reserved_stock__gt=0) | Q(damaged_stock__gt=0)).exists():
+            raise ValidationError({"detail": "This product still has on-hand, reserved or damaged stock. Restore it and reconcile stock before permanent deletion or archiving."})
 
     def _hard_delete_employee(self, employee):
         """
@@ -141,6 +179,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         refresh_runs_after_permanent_delete(run_ids)
 
     def _restore_record(self, record, user):
+        record = self._lock_record(record)
         if record.status != RecoveryRecord.STATUS_DELETED:
             raise ValidationError({"detail": "Only deleted records can be restored."})
         instance = self._get_object_instance(record)
@@ -206,12 +245,29 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         return record
 
     def _permanent_delete_record(self, record, user):
+        record = self._lock_record(record)
         if record.status != RecoveryRecord.STATUS_DELETED:
             raise ValidationError(
                 {"detail": "Only deleted records can be permanently deleted."}
             )
         instance = self._get_object_instance(record)
-        if instance is not None:
+        if self._is_product(record):
+            if instance is None:
+                raise ValidationError({"detail": "The deleted product could not be verified in its source database. Contact support before permanent removal."})
+            alias = instance._state.db
+            try:
+                with transaction.atomic(using=alias):
+                    product = self._locked_product(record, instance)
+                    # Check references before stock to explain the original blocker.
+                    Collector(using=alias).collect([product])
+                    self._require_empty_stock(product)
+                    product.delete(using=alias)
+            except ProtectedError as exc:
+                raise ProtectedProductError(
+                    "Permanent deletion is blocked by: " + protected_reference_summary(exc)
+                    + ". You can permanently archive the product if its stock is zero; transaction history will be retained."
+                ) from exc
+        elif instance is not None:
             try:
                 if record.module == "hrms" and record.model_name == "employee":
                     from apps.hrms.models import Employee
@@ -228,8 +284,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 raise ValidationError(
                     {
                         "detail": (
-                            "This record is referenced by protected transactions "
-                            "and cannot be permanently deleted."
+                            "Permanent deletion is blocked by: " + protected_reference_summary(exc) + "."
                         )
                     }
                 ) from exc
@@ -257,6 +312,45 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             before_values=record.snapshot,
         )
         return record
+
+    @action(detail=True, methods=["post"], url_path="permanent-archive")
+    @transaction.atomic
+    def permanent_archive(self, request, pk=None):
+        """Explicit, non-restorable archive; retain original product and history."""
+        record = self._lock_record(self.get_object())
+        if not self._is_product(record) or record.status != RecoveryRecord.STATUS_DELETED:
+            raise ValidationError({"detail": "Only deleted products can be permanently archived."})
+        if request.data.get("confirm") is not True:
+            raise ValidationError({"detail": "Confirm permanent archiving before continuing."})
+        instance = self._get_object_instance(record)
+        if instance is None:
+            raise ValidationError({"detail": "The deleted product could not be verified in its source database."})
+        alias = instance._state.db
+        with transaction.atomic(using=alias):
+            product = self._locked_product(record, instance)
+            try:
+                Collector(using=alias).collect([product])
+            except ProtectedError:
+                pass
+            else:
+                raise ValidationError({"detail": "No protected references remain. Use permanent deletion instead."})
+            self._require_empty_stock(product)
+            # Keep the soft-deleted product unchanged, including its SKU,
+            # primary key and all references. Never delete ledger/history rows.
+            record.status = RecoveryRecord.STATUS_ARCHIVED
+            record.permanently_deleted_at = timezone.now()
+            record.permanently_deleted_by = request.user
+            record.save(using="default", update_fields=[
+                "status", "permanently_deleted_at", "permanently_deleted_by", "updated_at"
+            ])
+            AuditLog.objects.create(
+                user=request.user, branch=record.branch, module="recovery",
+                action="permanent_archive",
+                description=f"{record.reference or record.record_name} permanently archived; referenced product and transaction history retained.",
+                object_type=f"{record.module}.{record.model_name}",
+                object_id=record.object_id, before_values=record.snapshot,
+            )
+        return Response(self.get_serializer(record).data)
 
     @action(detail=False, methods=["get"])
     def summary(self, request):
@@ -326,7 +420,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
     @transaction.atomic
     def restore(self, request, pk=None):
         record = self.get_object()
-        self._restore_record(record, request.user)
+        record = self._restore_record(record, request.user)
         return Response(self.get_serializer(record).data)
 
     @action(detail=True, methods=["delete"], url_path="permanent-delete")
