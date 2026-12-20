@@ -55,14 +55,14 @@ class MasterInventorySyncLog(models.Model):
     )
     product = models.ForeignKey(
         "inventory.Product",
-        on_delete=models.PROTECT,
+        on_delete=models.CASCADE,
         related_name="master_inventory_sync_logs",
     )
     variant = models.ForeignKey(
         "inventory.ProductVariant",
         null=True,
         blank=True,
-        on_delete=models.PROTECT,
+        on_delete=models.RESTRICT,
         related_name="master_inventory_sync_logs",
     )
     master_branch = models.ForeignKey(

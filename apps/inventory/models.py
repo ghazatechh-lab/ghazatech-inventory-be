@@ -416,14 +416,15 @@ class StockMovement(TimeStampedModel):
     )
     product = models.ForeignKey(
         Product,
-        on_delete=models.PROTECT,
+        on_delete=models.CASCADE,
         related_name="stock_movements",
     )
     variant = models.ForeignKey(
         ProductVariant,
         null=True,
         blank=True,
-        on_delete=models.PROTECT,
+        # Preserve history during standalone variant edits; allow a full product cascade.
+        on_delete=models.RESTRICT,
         related_name="stock_movements",
     )
     branch = models.ForeignKey(
@@ -518,14 +519,15 @@ class StockAdjustment(TimeStampedModel, BranchAwareModel):
     )
     product = models.ForeignKey(
         Product,
-        on_delete=models.PROTECT,
+        on_delete=models.CASCADE,
         related_name="stock_adjustments",
     )
     variant = models.ForeignKey(
         ProductVariant,
         null=True,
         blank=True,
-        on_delete=models.PROTECT,
+        # Preserve history during standalone variant edits; allow a full product cascade.
+        on_delete=models.RESTRICT,
         related_name="stock_adjustments",
     )
     adjustment_type = models.CharField(

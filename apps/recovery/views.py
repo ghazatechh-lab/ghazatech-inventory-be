@@ -4,7 +4,7 @@ from collections import Counter
 from django.contrib.contenttypes.models import ContentType
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.db.models.deletion import Collector, ProtectedError
+from django.db.models.deletion import Collector, ProtectedError, RestrictedError
 from django.http import HttpResponse
 from datetime import timedelta
 
@@ -28,7 +28,8 @@ class ProtectedProductError(APIException):
 
 
 def protected_reference_summary(exc):
-    counts = Counter(str(obj._meta.verbose_name_plural) for obj in exc.protected_objects)
+    objects = getattr(exc, "protected_objects", getattr(exc, "restricted_objects", ()))
+    counts = Counter(str(obj._meta.verbose_name_plural) for obj in objects)
     return ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
 
 
@@ -120,7 +121,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
         from apps.inventory.models import ProductStock
         stock = ProductStock.objects.using(product._state.db).filter(product_id=product.pk)
         if stock.filter(Q(current_stock__gt=0) | Q(reserved_stock__gt=0) | Q(damaged_stock__gt=0)).exists():
-            raise ValidationError({"detail": "This product still has on-hand, reserved or damaged stock. Restore it and reconcile stock before permanent deletion or archiving."})
+            raise ValidationError({"detail": "This product still has on-hand, reserved or damaged stock. Restore it and reconcile stock before archiving."})
 
     def _hard_delete_employee(self, employee):
         """
@@ -287,11 +288,13 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             try:
                 with transaction.atomic(using=alias):
                     product = self._locked_product(record, instance)
-                    # Check references before stock to explain the original blocker.
+                    # Explicit permanent deletion removes owned stock, rack
+                    # allocations, variants and movement/adjustment history.
+                    # Commercial references are still protected. Collect first
+                    # so no related rows are deleted on a protected product.
                     Collector(using=alias).collect([product])
-                    self._require_empty_stock(product)
                     product.delete(using=alias)
-            except ProtectedError as exc:
+            except (ProtectedError, RestrictedError) as exc:
                 raise ProtectedProductError(
                     "Permanent deletion is blocked by: " + protected_reference_summary(exc)
                     + ". You can permanently archive the product if its stock is zero; transaction history will be retained and the SKU/barcode can be reused."
@@ -359,7 +362,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             product = self._locked_product(record, instance)
             try:
                 Collector(using=alias).collect([product])
-            except ProtectedError:
+            except (ProtectedError, RestrictedError):
                 pass
             else:
                 raise ValidationError({"detail": "No protected references remain. Use permanent deletion instead."})

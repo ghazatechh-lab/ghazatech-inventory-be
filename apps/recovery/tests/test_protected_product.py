@@ -85,7 +85,9 @@ class ProtectedProductRecoveryTests(SimpleTestCase):
     @patch("apps.recovery.views.AuditLog.objects.create")
     @patch("apps.recovery.views.transaction.atomic", return_value=nullcontext())
     @patch("apps.recovery.views.Collector")
-    def test_unreferenced_empty_product_can_be_hard_deleted(self, collector, atomic, audit):
+    def test_unreferenced_product_can_be_hard_deleted_even_with_stock(self, collector, atomic, audit):
+        self.view._require_empty_stock.side_effect = ValidationError("Stock remains")
         self.view._permanent_delete_record(self.record, self.user)
+        self.view._require_empty_stock.assert_not_called()
         self.product.delete.assert_called_once_with(using="tenant_non_vat_5")
         self.assertEqual(self.record.status, RecoveryRecord.STATUS_PERMANENT)
