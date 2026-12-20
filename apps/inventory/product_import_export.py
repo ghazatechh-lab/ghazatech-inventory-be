@@ -342,7 +342,7 @@ def _import_parsed_products(request, branch, grouped, alias):
         barcode = product_data.get("barcode")
         if barcode not in (None, ""):
             barcode = str(barcode).strip()
-            if Product.objects.using(alias).filter(barcode=barcode).exists():
+            if Product.objects.using(alias).filter(branch_id=branch.pk, is_deleted=False, barcode=barcode).exists():
                 raise serializers.ValidationError(
                     {f"row_{row_number}": [f"Barcode '{barcode}' already exists."]}
                 )

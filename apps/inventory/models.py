@@ -5,6 +5,7 @@ from django.db import models
 
 from apps.common.models import BranchAwareModel, SoftDeleteModel, TimeStampedModel
 from django.db.models import F, Q
+from django.db.models.functions import Lower
 
 
 class Brand(TimeStampedModel):
@@ -130,18 +131,18 @@ class Product(TimeStampedModel, SoftDeleteModel):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["branch", "sku"],
-                condition=Q(branch__isnull=False),
+                "branch", Lower("sku"),
+                condition=Q(branch__isnull=False, is_deleted=False),
                 name="unique_product_sku_per_branch",
             ),
             models.UniqueConstraint(
                 fields=["branch", "barcode"],
-                condition=Q(branch__isnull=False, barcode__isnull=False),
+                condition=Q(branch__isnull=False, barcode__isnull=False, is_deleted=False),
                 name="unique_product_barcode_per_branch",
             ),
             models.UniqueConstraint(
-                fields=["sku"],
-                condition=Q(branch__isnull=True),
+                Lower("sku"),
+                condition=Q(branch__isnull=True, is_deleted=False),
                 name="unique_unassigned_product_sku",
             ),
         ]

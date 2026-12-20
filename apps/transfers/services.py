@@ -137,7 +137,7 @@ def _destination_product(source_product, destination_branch, destination_alias):
     # Avoid cross-tenant barcode collisions; SKU is stable transfer identity.
     barcode = source_product.barcode
     if barcode and Product.objects.using(destination_alias).filter(
-            branch_id=destination_branch.pk, barcode=barcode).exists():
+            branch_id=destination_branch.pk, is_deleted=False, barcode=barcode).exists():
         barcode = None
     return Product.objects.using(destination_alias).create(
         product_name=source_product.product_name, sku=source_product.sku,

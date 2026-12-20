@@ -2,7 +2,7 @@ import csv
 from collections import Counter
 
 from django.contrib.contenttypes.models import ContentType
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.db.models.deletion import Collector, ProtectedError
 from django.http import HttpResponse
@@ -187,7 +187,36 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError(
                 {"detail": "The original database record no longer exists."}
             )
-        if hasattr(instance, "is_deleted"):
+        if self._is_product(record):
+            # Lock and validate in the original tenant, never in the active
+            # request's database. The index is the final concurrent-write guard.
+            from apps.inventory.models import Product
+            alias = instance._state.db
+            try:
+                with transaction.atomic(using=alias):
+                    instance = self._locked_product(record, instance)
+                    live = Product.objects.using(alias).filter(
+                        branch_id=instance.branch_id, is_deleted=False,
+                    ).exclude(pk=instance.pk)
+                    if live.filter(sku__iexact=instance.sku).exists():
+                        raise ValidationError({"detail": "Cannot restore: this SKU is already used by another product in this branch."})
+                    if instance.barcode and live.filter(barcode=instance.barcode).exists():
+                        raise ValidationError({"detail": "Cannot restore: this barcode is already used by another product in this branch."})
+                    instance.is_deleted = False
+                    instance.deleted_at = None
+                    instance.deleted_by = None
+                    instance.save(using=alias, update_fields=[
+                        "is_deleted", "deleted_at", "deleted_by", "updated_at"
+                    ])
+            except IntegrityError as exc:
+                constraint = getattr(getattr(exc.__cause__, "diag", None), "constraint_name", "")
+                if constraint in {
+                    "unique_product_sku_per_branch", "unique_product_barcode_per_branch",
+                    "unique_unassigned_product_sku",
+                }:
+                    raise ValidationError({"detail": "Cannot restore: another product now uses this SKU or barcode."}) from exc
+                raise
+        elif hasattr(instance, "is_deleted"):
             instance.is_deleted = False
             update_fields = ["is_deleted"]
             if hasattr(instance, "deleted_at"):
@@ -265,7 +294,7 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
             except ProtectedError as exc:
                 raise ProtectedProductError(
                     "Permanent deletion is blocked by: " + protected_reference_summary(exc)
-                    + ". You can permanently archive the product if its stock is zero; transaction history will be retained."
+                    + ". You can permanently archive the product if its stock is zero; transaction history will be retained and the SKU/barcode can be reused."
                 ) from exc
         elif instance is not None:
             try:
@@ -336,7 +365,8 @@ class RecoveryRecordViewSet(viewsets.ReadOnlyModelViewSet):
                 raise ValidationError({"detail": "No protected references remain. Use permanent deletion instead."})
             self._require_empty_stock(product)
             # Keep the soft-deleted product unchanged, including its SKU,
-            # primary key and all references. Never delete ledger/history rows.
+            # primary key and references. Partial indexes allow reuse by
+            # a new product without altering any ledger/history rows.
             record.status = RecoveryRecord.STATUS_ARCHIVED
             record.permanently_deleted_at = timezone.now()
             record.permanently_deleted_by = request.user

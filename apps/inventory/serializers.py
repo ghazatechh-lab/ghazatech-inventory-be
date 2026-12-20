@@ -349,6 +349,7 @@ class ProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = "__all__"
+        validators = []  # Identifier checks are branch/database scoped below.
 
         read_only_fields = [
             "created_by_username",
@@ -622,6 +623,16 @@ class ProductSerializer(serializers.ModelSerializer):
             original_sku=(self.instance.sku if self.instance else None),
         )
 
+        barcode = attrs.get("barcode", getattr(self.instance, "barcode", None))
+        if barcode:
+            barcode_qs = Product.objects.using("default").filter(
+                branch_id=branch.pk, is_deleted=False, barcode=barcode,
+            )
+            if self.instance:
+                barcode_qs = barcode_qs.exclude(pk=self.instance.pk)
+            if barcode_qs.exists():
+                raise serializers.ValidationError({"barcode": "Barcode already exists in this branch."})
+
         compatible_models = str(
             attrs.get(
                 "compatible_models",
@@ -670,16 +681,7 @@ class ProductSerializer(serializers.ModelSerializer):
         if not normalized_value:
             return None
 
-        queryset = Product.objects.filter(barcode=normalized_value)
-
-        if self.instance:
-            queryset = queryset.exclude(pk=self.instance.pk)
-
-        if queryset.exists():
-            raise serializers.ValidationError(
-                "A product with this barcode already exists."
-            )
-
+        # Branch is resolved only during object-level validation.
         return normalized_value
 
     def validate_variants(self, variants):
@@ -900,7 +902,7 @@ class ProductSerializer(serializers.ModelSerializer):
         if not validated_data.get("barcode"):
             for _ in range(10):
                 candidate = "GHZ" + secrets.token_hex(6).upper()
-                if not Product.objects.filter(barcode=candidate).exists():
+                if not Product.objects.using("default").filter(branch_id=validated_data["branch"].pk, is_deleted=False, barcode=candidate).exists():
                     validated_data["barcode"] = candidate
                     break
             else:
@@ -1438,7 +1440,7 @@ class TenantProductSerializer(ProductSerializer):
         sku = str(attrs.get("sku", getattr(self.instance, "sku", "")) or "").strip()
         if not sku:
             raise serializers.ValidationError({"sku": "SKU is required."})
-        q = Product.objects.using(alias).filter(sku__iexact=sku, is_deleted=False)
+        q = Product.objects.using(alias).filter(branch_id=branch.pk, sku__iexact=sku, is_deleted=False)
         if self.instance:
             q = q.exclude(pk=self.instance.pk)
         if q.exists():
@@ -1446,6 +1448,15 @@ class TenantProductSerializer(ProductSerializer):
                 {"sku": "SKU already exists in this branch."}
             )
         attrs["sku"] = sku
+        barcode = attrs.get("barcode", getattr(self.instance, "barcode", None))
+        if barcode:
+            barcode_qs = Product.objects.using(alias).filter(
+                branch_id=branch.pk, is_deleted=False, barcode=barcode,
+            )
+            if self.instance:
+                barcode_qs = barcode_qs.exclude(pk=self.instance.pk)
+            if barcode_qs.exists():
+                raise serializers.ValidationError({"barcode": "Barcode already exists in this branch."})
         supplier_id = attrs.get("supplier")
         if supplier_id not in (None, "", 0, "0"):
             from apps.suppliers.models import Supplier
