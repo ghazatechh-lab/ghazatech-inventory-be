@@ -42,7 +42,7 @@ from .serializers import (
 from .services import adjust_stock, resolve_unit_cost_excluding_vat
 from apps.branch_data.services import database_alias_for_branch
 from apps.branches.models import Branch
-from .permissions import ReferenceDataPermission
+from .permissions import ReferenceDataPermission, ProductFormOptionsPermission
 from .product_import_export import (
     import_products_from_workbook,
     product_export_response,
@@ -1051,6 +1051,38 @@ class ProductViewSet(ModelViewSet):
             queryset = self._filter_catalogue_names(queryset, self.request.query_params)
 
         return queryset.order_by("product_name", "pk")
+
+    @action(
+        detail=False, methods=["get"], url_path="form-branches",
+        permission_classes=[IsAuthenticated, ProductFormOptionsPermission],
+    )
+    def form_branches(self, request):
+        """Return only branch labels needed for an authorized product form."""
+        from apps.common.three_branch import user_can_access_branch
+        branches = Branch.objects.using("default").filter(is_active=True).order_by(
+            "branch_code", "branch_name", "pk"
+        )
+        return Response([
+            {"id": branch.pk, "branch_code": branch.branch_code,
+             "branch_name": branch.branch_name, "tax_mode": branch.tax_mode}
+            for branch in branches if user_can_access_branch(request.user, branch)
+        ])
+
+    @action(
+        detail=False, methods=["get"], url_path="supplier-options",
+        permission_classes=[IsAuthenticated, ProductFormOptionsPermission],
+    )
+    def supplier_options(self, request):
+        """Safe selector: no supplier financial/contact/document fields."""
+        from apps.common.three_branch import ensure_branch_access
+        from apps.suppliers.models import Supplier
+
+        branch, alias = _inventory_request_scope(request, require_physical=True)
+        ensure_branch_access(request.user, branch)
+        suppliers = Supplier.objects.using(alias).filter(
+            branch_id=branch.pk, is_deleted=False, is_active=True,
+        ).order_by("supplier_name", "pk").values("id", "supplier_name", "supplier_code")
+        return Response(list(suppliers))
 
     @action(detail=True, methods=["get", "patch"], url_path="initial-quantity")
     def initial_quantity(self, request, pk=None):

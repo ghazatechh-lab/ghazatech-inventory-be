@@ -44,3 +44,18 @@ class ReferenceDataPermission(BasePermission):
             resource = "racks"
         has = getattr(user, "has_operation_permission", None)
         return bool(has and has(f"inventory.{resource}.{operation}"))
+
+class ProductFormOptionsPermission(BasePermission):
+    """Minimal product-form lookups, not permission to manage suppliers."""
+    message = "Product create or edit permission is required to load form options."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated or not user.is_active:
+            return False
+        from apps.common.permission_helpers import is_admin_user
+        if is_admin_user(user):
+            return True
+        return any(user.has_operation_permission(code) for code in (
+            "inventory.products.create", "inventory.products.edit",
+        ))

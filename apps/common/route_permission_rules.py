@@ -49,7 +49,7 @@ ROUTE_RESOURCE_RULES = [
     (r"^/api/inventory/stock", "inventory.stock"),
     (r"^/api/transfers", "inventory.transfers"),
     (r"^/api/customers", "customers.customers"),
-    (r"^/api/suppliers", "suppliers.suppliers"),
+    (r"^/api/suppliers", "purchase.suppliers"),
     (r"^/api/sales/quotations", "sales.quotations"),
     (r"^/api/sales/orders", "sales.orders"),
     (r"^/api/sales/delivery-notes", "sales.delivery_notes"),

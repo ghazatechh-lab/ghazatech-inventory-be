@@ -139,6 +139,10 @@ def annotate_response(request, response):
     collection, _ = collection_and_pk(request.path)
     if not collection or collection.startswith(('/api/audit-logs/', '/api/recovery/')):
         return
+    # Product-form options carry supplier/branch IDs, not Product record IDs;
+    # preserve the minimal selector payload and skip actor queries.
+    if collection in ("/api/products/form-branches/", "/api/products/supplier-options/"):
+        return
     rows = rows_from_data(getattr(response, 'data', None))
     if not rows or len(rows) > 1000:
         return
